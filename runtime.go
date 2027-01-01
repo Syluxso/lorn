@@ -16,9 +16,11 @@ type Runtime struct {
 	mem   Memory
 	llm   LLM
 	Auth  Auth
+	Loop  Loop
 }
 
 // Open builds a runtime from config. A nil LLM uses Echo.
+// A nil Loop uses DefaultLoop.
 func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 	async, err := openAsync(ctx, cfg.Async)
 	if err != nil {
@@ -28,7 +30,7 @@ func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	rt := &Runtime{cfg: &cfg, async: async, mem: mem}
+	rt := &Runtime{cfg: &cfg, async: async, mem: mem, Loop: DefaultLoop{}}
 	if llm == nil {
 		llm = Router{cfg: rt.cfg, client: http.DefaultClient}
 	}
@@ -86,6 +88,7 @@ type SubmitRequest struct {
 	Model    string
 	Envelope string
 	Context  *bool
+	MaxLoops int
 	Identity Identity
 }
 
@@ -104,6 +107,10 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	if err != nil {
 		return "", err
 	}
+	maxLoops := req.MaxLoops
+	if maxLoops == 0 {
+		maxLoops = spec.MaxLoops
+	}
 	rec := RunRecord{
 		ID:             uuid.NewString(),
 		Turn:           name,
@@ -111,6 +118,7 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 		Model:          req.Model,
 		Envelope:       envelope,
 		Context:        boolPtr(withContext),
+		MaxLoops:       maxLoops,
 		OrganizationID: req.Identity.OrganizationID,
 		TenantID:       req.Identity.TenantID,
 		UserID:         req.Identity.UserID,
@@ -198,6 +206,16 @@ func (rt *Runtime) Trace(ctx context.Context, id string) (Trace, error) {
 }
 
 func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
+	loop := rt.Loop
+	if loop == nil {
+		loop = DefaultLoop{}
+	}
+	return loop.Run(ctx, rt, rec)
+}
+
+// executeSteps is the default single-pass (or limited multi-pass) implementation.
+// Called by DefaultLoop. Custom loops may call it or ignore it.
+func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	spec := rt.cfg.Turns[rec.Turn]
 	env, err := rt.liveEnvelope(rec.Envelope)
 	if err != nil {
@@ -231,6 +249,8 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 	if withContext {
 		remembered = append(remembered, Message{Role: "user", Content: rec.Input})
 	}
+	maxLoops := maxLoopsFor(rt.cfg, rec)
+	seq := 1
 	for i, name := range names {
 		step := rt.cfg.Steps[name]
 		callMessages := messages
@@ -253,13 +273,49 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 		if err := rt.mem.AppendStep(ctx, StepRecord{
 			ID:      uuid.NewString(),
 			TurnID:  rec.ID,
-			Seq:     i + 1,
+			Seq:     seq,
 			Name:    name,
 			Role:    "assistant",
 			Content: text,
 			Model:   out.Model,
 		}); err != nil {
 			return err
+		}
+		seq++
+		// Optional tool loop only when maxLoops > 1 and tools are allowed/registered.
+		if maxLoops > 1 && i == len(names)-1 {
+			calls := parseToolCalls(text)
+			loops := 1
+			for len(calls) > 0 && loops < maxLoops {
+				toolMsgs := callTools(ctx, calls, env.Tools)
+				messages = append(messages, toolMsgs...)
+				out, err = rt.llm.Complete(ctx, Completion{Model: model, Messages: messages})
+				if err != nil {
+					return err
+				}
+				text, err = shapeOutput(env, out.Text)
+				if err != nil {
+					return err
+				}
+				messages = append(messages, Message{Role: "assistant", Content: text})
+				if withContext {
+					remembered = append(remembered, Message{Role: "assistant", Content: text})
+				}
+				if err := rt.mem.AppendStep(ctx, StepRecord{
+					ID:      uuid.NewString(),
+					TurnID:  rec.ID,
+					Seq:     seq,
+					Name:    name,
+					Role:    "assistant",
+					Content: text,
+					Model:   out.Model,
+				}); err != nil {
+					return err
+				}
+				seq++
+				loops++
+				calls = parseToolCalls(text)
+			}
 		}
 	}
 	if withContext {
