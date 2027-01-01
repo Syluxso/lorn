@@ -64,6 +64,8 @@ ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS output_tokens INT NOT NULL DEFAU
 ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS total_tokens INT NOT NULL DEFAULT 0;
 ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS tool_calls TEXT NOT NULL DEFAULT '';
 ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS call_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS caller_client TEXT NOT NULL DEFAULT '';
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS caller_kind TEXT NOT NULL DEFAULT '';
 `)
 	return err
 }
@@ -71,9 +73,9 @@ ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS call_id TEXT NOT NULL DEFAULT ''
 // AppendStep stores one step.
 func (m *PostgresMemory) AppendStep(ctx context.Context, step StepRecord) error {
 	_, err := m.db.ExecContext(ctx, `
-INSERT INTO lorn_steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
-		step.ID, step.InvocationID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total, encodeCalls(step.ToolCalls), step.CallID)
+INSERT INTO lorn_steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id, caller_client, caller_kind)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+		step.ID, step.InvocationID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total, encodeCalls(step.ToolCalls), step.CallID, step.CallerClient, step.CallerKind)
 	if err != nil {
 		return fmt.Errorf("lorn: postgres step: %w", err)
 	}
@@ -83,7 +85,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
 // Steps lists steps for one turn in order.
 func (m *PostgresMemory) Steps(ctx context.Context, scope Scope, turnID string) ([]StepRecord, error) {
 	rows, err := m.db.QueryContext(ctx, `
-SELECT id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id
+SELECT id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id, caller_client, caller_kind
 FROM lorn_steps WHERE turn_id = $1 ORDER BY seq`, turnID)
 	if err != nil {
 		return nil, err
@@ -93,7 +95,7 @@ FROM lorn_steps WHERE turn_id = $1 ORDER BY seq`, turnID)
 	for rows.Next() {
 		var s StepRecord
 		var owner, calls string
-		if err := rows.Scan(&s.ID, &s.InvocationID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total, &calls, &s.CallID); err != nil {
+		if err := rows.Scan(&s.ID, &s.InvocationID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total, &calls, &s.CallID, &s.CallerClient, &s.CallerKind); err != nil {
 			return nil, err
 		}
 		s.Owner = decodeOwner(owner)

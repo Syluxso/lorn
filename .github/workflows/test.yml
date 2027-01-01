@@ -25,3 +25,7 @@ jobs:
             echo "old public names remain"
             exit 1
           fi
+          if git grep -n -E 'parseChildren|childSpec' -- '*.go'; then
+            echo "children text parser remains"
+            exit 1
+          fi

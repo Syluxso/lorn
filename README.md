@@ -41,6 +41,8 @@ An **invocation** is one piece of work. A **step** is one model call in that inv
 
 `lorn invocation`, `lorn run`, `lorn serve`, and `lorn mcp` call `Await` for the id they just enqueued. A request does not execute a different invocation. `ExecuteUntilEmpty` is for the worker. The long-running runtime is not part of those commands.
 
+`Await` stops when the caller's context ends, or when `runtime.await` passes. The default is `50s`. That is under the default HTTP write timeout of `60s`. A longer run should use `"await": false` and then `GET` the id. The poll starts at `200ms` and grows to `1s`. It does not poll every few milliseconds. The timeout error is `lorn: invocation did not finish`.
+
 Model for a step, first non-empty wins: enqueue `--model` / JSON `model`, then the step `model`, then the invocation `model`, then the mode `model`, then `echo`.
 
 An unknown model name uses echo. The step still records the name you sent. A driver name that is not registered returns `lorn: unknown model driver "..."`.
@@ -112,12 +114,23 @@ models:
     timeout: 60s
 ```
 
-`driver: kafka` with empty `brokers` fails at open. Kafka `Get` returns runs this process enqueued. The topic is the queue.
+`driver: kafka` with empty `brokers` fails at open with `lorn: kafka async driver needs brokers`. Kafka also requires the environment variable `LORN_QUEUE_KEY`. Open fails without it: `lorn: kafka async driver needs LORN_QUEUE_KEY`. SQLite does not use that key.
+
+Kafka carries one signed message per run: `{"id","sig"}`. The run row, its status, its lease, and its principal live in the shared store at `async.dsn` (SQLite). Another process that opens the same DSN and the same topic can claim the run and read the result. A restart still sees rows written before it stopped. `Get` does not depend on the memory of the process that enqueued the run.
+
+The message is only the id and the signature:
+
+```json
+{"id":"<run id>","sig":"<hex hmac-sha256>"}
+```
+
+The signature is HMAC-SHA256 with the key in `LORN_QUEUE_KEY`. The signed text is the run id, the input, the organization id, the tenant id, the user id, the platform flag, the caller client, the caller kind, the group ids in sorted order, the roles in sorted order, and the claims in sorted key order. The worker runs the row only when that signature matches. A message that is not JSON, a message with an empty id or an empty signature, a missing row, and a signature that does not match go to `<topic>.dlq`. The dead-letter record has an `error` header. The worker then commits the original message and continues. One bad message does not stop a later run. An altered row stays queued. The worker does not run it. The default topic is `lorn.runs`. The dead-letter topic is `lorn.runs.dlq`.
 
 ```yaml
 runtime:
   lease: 30s
   maxAttempts: 3
+  await: 50s          # Await gives up after this. Keep it under http.writeTimeout.
 http:
   headerTimeout: 5s
   readTimeout: 15s
@@ -156,7 +169,120 @@ rt.Auth = lorn.TokenAuth{
 }
 ```
 
-`TokenAuth` is for development. It compares every configured token with `subtle.ConstantTimeCompare`. It does not stop at the first match. Production code supplies its own `Auth`. Leave `Auth` nil to skip the check.
+`TokenAuth` is for development. It compares every configured token with `subtle.ConstantTimeCompare`. It does not stop at the first match. A bad token returns `ErrUnauthenticated` (`lorn: unauthenticated`). Production code supplies its own `Auth`. Leave `Auth` nil to skip the check.
+
+The host returns `ErrUnauthenticated` or `ErrForbidden`. HTTP and HTTP MCP map those to `401` and `403`. Lorn does not choose `403` by itself. Any other identity error is `500`.
+
+## Principal
+
+The principal is the party the agent acts as. The caller is who started the run. The host sets both. Lorn stores them and does not add a second permission check.
+
+A library caller sets `EnqueueRequest.Identity`. HTTP and HTTP MCP take identity only from `Runtime.Auth`. The JSON body, the MCP arguments, the model output, a tool result, and a child request cannot set or change it. A child always receives the parent's principal and caller.
+
+```go
+id := lorn.Identity{
+    Principal: lorn.Principal{
+        UserID: "bob", GroupIDs: []string{"support"},
+        TenantID: "ten", OrganizationID: "org",
+    },
+    Caller: lorn.Caller{ClientID: "billing", Kind: "service"},
+    Roles:  []string{"reader"},
+    Claims: map[string]string{"team": "blue"},
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `principal.userId` | The person the agent acts as. |
+| `principal.groupIds` | Group ids from the host. Lorn does not check that a group sits inside one tenant. |
+| `principal.tenantId` | Tenant id. |
+| `principal.organizationId` | Organization id. |
+| `principal.platform` | Platform flag. Lorn uses it only so that caller's reads are not limited to one row owner. |
+| `caller.clientId` | Client that started the run. |
+| `caller.kind` | `user`, `service`, or `operator`. Recorded for audit. It does not change what the agent may do. |
+| `roles`, `claims` | Facts from the host. Lorn stores them and does not interpret them. |
+
+`OrganizationID`, `TenantID`, `UserID`, and `Operator` on `Identity` still work. They mirror the principal. `Operator: true` is the platform flag.
+
+Before each tool call the worker puts that identity on the context. A tool reads it with `lorn.IdentityFrom(ctx)`. Arguments from the model are not identity. A tool that wants another service's token calls `lorn.Credential(ctx)`. That calls the hook from `lorn.RegisterCredentials`. The hook sees the principal. It does not see the caller's `Authorization` header. Lorn does not store, log, or put that header on the run, the step, or the tool context.
+
+`security.toolLevels` is off by default. Off means every visible tool is offered. On means a tool is offered only when the principal reaches the tool's level. A tool declares the level with `Level() string`. A tool with no level is always offered.
+
+| Level | The principal reaches it when |
+| --- | --- |
+| `user` | `userId` is set |
+| `group` | at least one group id is set |
+| `tenant` | `tenantId` is set |
+| `org` | `organizationId` is set |
+| `platform` | `platform` is true |
+
+A user id alone does not reach an org tool. A principal that carries both a user id and an organization id reaches both tools in the same run. A missing level, and the level `any`, are always offered. An unknown level is not offered. `lorn.spawn` stays hidden unless `children.enabled` is true. Tool levels do not change that rule.
+
+```go
+type orgTool struct{}
+
+func (orgTool) Name() string        { return "org_rows" }
+func (orgTool) Description() string { return "rows for this organization" }
+func (orgTool) Level() string       { return "org" }
+func (orgTool) Call(ctx context.Context, args map[string]any) (string, error) {
+    id, _ := lorn.IdentityFrom(ctx)
+    return id.Principal.OrganizationID, nil
+}
+```
+
+Set the switch in config. The default is off.
+
+```yaml
+security:
+  toolLevels: true
+```
+
+`lorn.RegisterCredentials` supplies an outgoing token. The hook receives the run identity. It does not receive `Authorization`.
+
+```go
+lorn.RegisterCredentials(func(ctx context.Context, id lorn.Identity) (string, error) {
+    if id.Caller.Kind == "service" && id.Principal.UserID == "bob" {
+        return "outgoing-token", nil
+    }
+    return "", errors.New("lorn: no credentials")
+})
+```
+
+A tool calls `token, err := lorn.Credential(ctx)`. Lorn does not keep the caller's header in the SQLite files.
+
+`lorn.RegisterModelHook` chooses the driver, model id, API key, and base URL for one run from its principal. With no hook, the config model and `apiKeyEnv` are unchanged. The hook's API key replaces the environment key for that call.
+
+```go
+lorn.RegisterModelHook(func(ctx context.Context, id lorn.Identity, model string) (lorn.ModelPlan, error) {
+    return lorn.ModelPlan{Driver: "openai", Model: model, APIKey: "key-" + id.Principal.UserID}, nil
+})
+```
+
+A service enqueue for user Bob reaches only Bob. The host sets the principal. A model argument that names another user does not change it.
+
+```go
+_, err := rt.Enqueue(ctx, lorn.EnqueueRequest{
+    Invocation: "agent",
+    Input:      "read my row",
+    Identity: lorn.Identity{
+        Principal: lorn.Principal{UserID: "bob", TenantID: "ten", OrganizationID: "org"},
+        Caller:    lorn.Caller{ClientID: "billing", Kind: "service"},
+    },
+})
+```
+
+The finished invocation includes the principal and the caller when they are set. Empty values stay out of the JSON. A step includes `callerClient` and `callerKind` when they are set.
+
+```json
+"principal": {"userId": "bob", "tenantId": "ten", "organizationId": "org"},
+"caller": {"clientId": "billing", "kind": "service"}
+```
+
+The caller is stored on the run, on each step, and with the usage counts on those rows. `Find` accepts `CallerClient` and `CallerKind`. Empty fields do not filter.
+
+```go
+list, _ := rt.Find(ctx, lorn.Scope{}, lorn.OwnerQuery{CallerClient: "billing", CallerKind: "service"})
+```
 
 ## Conversations
 
@@ -413,7 +539,9 @@ A rejected child does not fail the parent. The parent gets the error tool step a
 
 Each run stores `lease` and `maxAttempts` at enqueue. The defaults are `30s` and `3`. An enqueue value may only lower them.
 
-`Claim` sets status `running`, sets `lease_until`, records the worker id, and adds one attempt. The worker renews the lease before each model call. `Claim` also takes a `running` row whose lease has expired when `attempt` is still below `maxAttempts`. A row at the attempt cap with an expired lease is marked `failed` with `lorn: lease expired`.
+`Claim` sets status `running`, sets `lease_until`, records the worker id, and adds one attempt. While the run is active the worker renews the lease on a timer, about every one third of the lease, and again before each model call. A renewal that fails stops that worker. `Claim` also takes a `running` row whose lease has expired when `attempt` is still below `maxAttempts`. A row at the attempt cap with an expired lease is marked `failed` with `lorn: lease expired`.
+
+Every step write and every finish checks the attempt and the worker id. A worker whose lease was taken gets `lorn: lease lost`. That worker does not save a step and does not finish the run. `ExecuteNext` and `Await` do not mark that run failed. The worker that holds the current attempt is the only one that can write.
 
 A reclaimed run resumes after the last saved step. It does not repeat a saved model reply. It does not run a tool whose result is already saved. A tool may implement `RetrySafe() bool`. The default is not retry-safe. A non-retry-safe tool that was interrupted mid-call fails the run with `lorn: tool <name> is not retry-safe`. A retry-safe tool with no saved result may run again.
 
@@ -543,7 +671,7 @@ run 15132647-0336-449c-8734-1a24232cf295
 
 ## HTTP
 
-`Content-Type` is `application/json`. Auth is off in the CLI, so no header is required. A library caller can set `Runtime.Auth`. Then every route except `/healthz` needs `Authorization`. `TokenAuth` requires `Bearer <token>` or returns `401` `{"error":"lorn: unauthorized"}`.
+`Content-Type` is `application/json`. Auth is off in the CLI, so no header is required. A library caller can set `Runtime.Auth`. Then every route except `/healthz` needs `Authorization`. `TokenAuth` requires `Bearer <token>` or returns `401` `{"error":"lorn: unauthenticated"}`. `ErrForbidden` from the host is `403` `{"error":"lorn: forbidden"}`.
 
 `GET /healthz`
 
@@ -551,16 +679,17 @@ run 15132647-0336-449c-8734-1a24232cf295
 {"status":"UP"}
 ```
 
-`POST /v1/invocations` enqueues the invocation, waits for that id, and returns it. Set `"await": false` to return `202` and the id. The body does not run any other queued invocation. `Await` gives up after two minutes with `lorn: invocation did not finish`.
+`POST /v1/invocations` enqueues the invocation, waits for that id, and returns it. Set `"await": false` to return `202` and the id. The body does not run any other queued invocation. `Await` stops at the caller deadline, or at `runtime.await`. The default is `50s`. The error is `lorn: invocation did not finish`.
 
-Body fields: `invocation` (default `agent`), `input`, `model`, `mode`, `context`, `maxLoops`, `toolPolicy`, `compression`, `compressionLimit`, `usage`, `entityId`, `owner`, `parentId`, `parentType`, `inheritContext`, `wait`, `conversationId`, `await`. `maxLoops` `0` or omitted keeps the config value. Empty `toolPolicy` keeps the invocation, then the mode. Empty `compression` and `usage` keep the invocation, then config. `owner` is a string map. Empty `conversationId` starts a new conversation. Empty owner fields are omitted from the invocation JSON. A non-zero usage object has `input`, `output`, and `total`.
+Body fields: `invocation` (default `agent`), `input`, `model`, `mode`, `context`, `maxLoops`, `toolPolicy`, `compression`, `compressionLimit`, `usage`, `entityId`, `owner`, `parentId`, `parentType`, `inheritContext`, `wait`, `conversationId`, `await`. `maxLoops` `0` or omitted keeps the config value. Empty `toolPolicy` keeps the invocation, then the mode. Empty `compression` and `usage` keep the invocation, then config. `owner` is a string map. Empty `conversationId` starts a new conversation. Empty owner fields are omitted from the invocation JSON. A non-zero usage object has `input`, `output`, and `total`. The body cannot set `principal`, `caller`, `roles`, `claims`, `userId`, `tenantId`, `organizationId`, or `operator`. HTTP takes those only from `Runtime.Auth`.
 
 | Status | When |
 | --- | --- |
 | `200` | The invocation finished. The body is `{"invocation":...}`. |
 | `202` | `"await": false`. The body is `{"id":"<invocation id>"}`. |
 | `400` | Bad JSON, unknown invocation, or an enqueue error. |
-| `401` | `Auth` is set and the header is missing or wrong. |
+| `401` | The host returned `ErrUnauthenticated`. The body is `{"error":"lorn: unauthenticated"}`. |
+| `403` | The host returned `ErrForbidden`. The body is `{"error":"lorn: forbidden"}`. |
 | `404` | Unknown id, or an id outside the caller scope. The body is `{"error":"lorn: not found"}`. |
 | `413` | The body is larger than `http.maxBytes` (default 1 MiB). |
 | `502` | `Await` failed. The body is `{"error":"..."}`. |
@@ -579,7 +708,7 @@ Request:
 {"invocation":{"id":"919656a8-36d2-46ec-a164-05467acae08c","name":"agent","status":"completed","input":"hello","steps":[{"id":"d3ff73e4-c875-4009-8fcd-50b30a65a5cd","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}
 ```
 
-Empty identity fields are omitted. A non-empty model adds `"model"` on the invocation object after `"input"`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant` or `tool`), `content`, and `model`. A tool step uses the tool name as `name`. `lorn.spawn` is a tool step on the parent. The child invocation is a separate object with `parentId` and `parentType` when those are set. A step may also include `toolCalls`, `callId`, `usage`, `userId`, `entityId`, and `owner` when those values are set.
+Empty identity fields are omitted. A non-empty model adds `"model"` on the invocation object after `"input"`. When the host set them, the invocation object also has `principal`, `caller`, `roles`, and `claims`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant` or `tool`), `content`, and `model`. A tool step uses the tool name as `name`. `lorn.spawn` is a tool step on the parent. The child invocation is a separate object with `parentId` and `parentType` when those are set. A step may also include `toolCalls`, `callId`, `usage`, `userId`, `entityId`, `owner`, `callerClient`, and `callerKind` when those values are set.
 
 `GET /v1/invocations/{id}` returns the same `{"invocation":...}` object. An unknown id, or an id outside the caller scope, is `404` `{"error":"lorn: not found"}`.
 
@@ -603,7 +732,7 @@ A model error during `Await` is `502` `{"error":"..."}`.
 
 One tool: `lorn_invocation`. Protocol `2024-11-05`. Methods: `initialize`, `tools/list`, `tools/call`. Any other method, including `notifications/initialized`, returns JSON-RPC `-32601`. No resources, prompts, or sampling. `capabilities.tools` is `{}`.
 
-Stdio (`lorn mcp`) and `POST /mcp` use the same bodies. HTTP status is `200` for JSON-RPC results and for `-32601`. A bad tool payload is HTTP `400` `{"error":"..."}` with no `jsonrpc` wrapper. An enqueue failure is HTTP `400`. An `Await` failure is HTTP `502`. Auth failure on HTTP MCP is HTTP `401` `{"error":"lorn: unauthorized"}`. Stdio MCP does not send `Authorization`. The body limit and the server timeouts are the same as the HTTP API.
+Stdio (`lorn mcp`) and `POST /mcp` use the same bodies. HTTP status is `200` for JSON-RPC results and for `-32601`. A bad tool payload is HTTP `400` `{"error":"..."}` with no `jsonrpc` wrapper. An enqueue failure is HTTP `400`. An `Await` failure is HTTP `502`. Auth failure on HTTP MCP is HTTP `401` `{"error":"lorn: unauthenticated"}` or HTTP `403` `{"error":"lorn: forbidden"}` when the host returns `ErrForbidden`. `initialize`, `tools/list`, and `tools/call` all use that check when `Auth` is set. Stdio MCP does not send `Authorization`. The body limit and the server timeouts are the same as the HTTP API.
 
 Request `initialize`:
 

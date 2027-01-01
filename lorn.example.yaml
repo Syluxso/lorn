@@ -9,6 +9,9 @@ runtime:
   interval: 250ms
   lease: 30s
   maxAttempts: 3
+  await: 50s
+security:
+  toolLevels: false
 http:
   headerTimeout: 5s
   readTimeout: 15s

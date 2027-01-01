@@ -7,30 +7,6 @@ import (
 	"strings"
 )
 
-type childSpec struct {
-	Invocation       string `json:"invocation"`
-	Input            string `json:"input"`
-	Mode             string `json:"mode"`
-	ToolPolicy       string `json:"toolPolicy"`
-	InheritContext   *bool  `json:"inheritContext"`
-	Wait             *bool  `json:"wait"`
-	Model            string `json:"model"`
-	MaxLoops         int    `json:"maxLoops"`
-	Compression      string `json:"compression"`
-	CompressionLimit int    `json:"compressionLimit"`
-	Usage            string `json:"usage"`
-}
-
-func parseChildren(text string) []childSpec {
-	var probe struct {
-		Children []childSpec `json:"children"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &probe); err != nil {
-		return nil
-	}
-	return probe.Children
-}
-
 func encodeMessages(msgs []Message) string {
 	if len(msgs) == 0 {
 		return ""

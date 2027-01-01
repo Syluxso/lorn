@@ -47,6 +47,12 @@ type RunRecord struct {
 	MaxChildDepth    int
 	MaxChildren      int
 	TreeBudget       int
+	GroupIDs         []string
+	Platform         bool
+	CallerClient     string
+	CallerKind       string
+	Roles            []string
+	Claims           map[string]string
 }
 
 // StepRecord is one stored model call inside an invocation.
@@ -66,6 +72,8 @@ type StepRecord struct {
 	ParentType   string
 	ToolCalls    []ToolCall
 	CallID       string
+	CallerClient string
+	CallerKind   string
 }
 
 // Invocation is the public view of one enqueued invocation and its steps.
@@ -85,25 +93,31 @@ type Invocation struct {
 	Usage          Usage             `json:"usage,omitzero"`
 	ParentID       string            `json:"parentId,omitempty"`
 	ParentType     string            `json:"parentType,omitempty"`
+	Principal      Principal         `json:"principal,omitzero"`
+	Caller         Caller            `json:"caller,omitzero"`
+	Roles          []string          `json:"roles,omitempty"`
+	Claims         map[string]string `json:"claims,omitempty"`
 	Steps          []Step            `json:"steps"`
 }
 
 // Step is one model call inside an invocation.
 type Step struct {
-	ID         string            `json:"id"`
-	Seq        int               `json:"seq"`
-	Name       string            `json:"name"`
-	Role       string            `json:"role"`
-	Content    string            `json:"content"`
-	Model      string            `json:"model"`
-	UserID     string            `json:"userId,omitempty"`
-	EntityID   string            `json:"entityId,omitempty"`
-	Owner      map[string]string `json:"owner,omitempty"`
-	Usage      Usage             `json:"usage,omitzero"`
-	ParentID   string            `json:"parentId,omitempty"`
-	ParentType string            `json:"parentType,omitempty"`
-	ToolCalls  []ToolCall        `json:"toolCalls,omitempty"`
-	CallID     string            `json:"callId,omitempty"`
+	ID           string            `json:"id"`
+	Seq          int               `json:"seq"`
+	Name         string            `json:"name"`
+	Role         string            `json:"role"`
+	Content      string            `json:"content"`
+	Model        string            `json:"model"`
+	UserID       string            `json:"userId,omitempty"`
+	EntityID     string            `json:"entityId,omitempty"`
+	Owner        map[string]string `json:"owner,omitempty"`
+	Usage        Usage             `json:"usage,omitzero"`
+	ParentID     string            `json:"parentId,omitempty"`
+	ParentType   string            `json:"parentType,omitempty"`
+	ToolCalls    []ToolCall        `json:"toolCalls,omitempty"`
+	CallID       string            `json:"callId,omitempty"`
+	CallerClient string            `json:"callerClient,omitempty"`
+	CallerKind   string            `json:"callerKind,omitempty"`
 }
 
 // Trace is the internal run for an invocation. Callers ask for it on purpose.

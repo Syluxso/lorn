@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -149,7 +150,7 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 			return "", err
 		}
 		parent = &prec
-		req.Identity = Identity{OrganizationID: prec.OrganizationID, TenantID: prec.TenantID, UserID: prec.UserID}
+		req.Identity = identityFromRun(prec)
 		if err := rt.limitChild(ctx, prec, &req); err != nil {
 			return "", err
 		}
@@ -253,6 +254,7 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 		MaxChildren:      maxChildren,
 		TreeBudget:       treeBudget,
 	}
+	applyIdentity(&rec, req.Identity)
 	if err := rt.async.Enqueue(ctx, rec); err != nil {
 		return "", err
 	}
@@ -268,8 +270,14 @@ func (rt *Runtime) ExecuteNext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ctx = withAttempt(ctx, rec.Attempt)
 	if err := rt.execute(ctx, rec); err != nil {
-		_ = rt.async.Complete(ctx, rec.ID, "failed", err.Error())
+		if errors.Is(err, ErrLeaseLost) {
+			return err
+		}
+		if cerr := rt.async.Complete(ctx, rec.ID, "failed", err.Error()); errors.Is(cerr, ErrLeaseLost) {
+			return ErrLeaseLost
+		}
 		return err
 	}
 	return nil
@@ -277,12 +285,21 @@ func (rt *Runtime) ExecuteNext(ctx context.Context) error {
 
 // Await runs one invocation and waits until it finishes.
 // It does not claim any other invocation.
+// The wait ends when ctx ends or when runtime.await passes. The default limit is 50s.
+// The poll interval starts at 200ms and grows to 1s.
 func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
 	ctx = context.WithValue(ctx, workerKey{}, rt.workerID)
-	deadline := time.Now().Add(2 * time.Minute)
+	deadline := time.Now().Add(rt.awaitLimit())
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	wait := 200 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("lorn: invocation did not finish")
 		}
 		rec, err := rt.async.Get(ctx, scope, id)
 		if err != nil {
@@ -306,23 +323,65 @@ func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
 			}
 			claimed, err := claimer.ClaimID(ctx, id)
 			if err != nil {
-				if time.Now().After(deadline) {
-					return fmt.Errorf("lorn: invocation did not finish")
+				if err := rt.sleepAwait(ctx, deadline, wait); err != nil {
+					return err
 				}
-				time.Sleep(5 * time.Millisecond)
+				wait = growAwait(wait)
 				continue
 			}
+			ctx = withAttempt(ctx, claimed.Attempt)
 			if err := rt.execute(ctx, claimed); err != nil {
-				_ = rt.async.Complete(ctx, id, "failed", err.Error())
+				if errors.Is(err, ErrLeaseLost) {
+					return err
+				}
+				if cerr := rt.async.Complete(ctx, id, "failed", err.Error()); errors.Is(cerr, ErrLeaseLost) {
+					return ErrLeaseLost
+				}
 				return err
 			}
 			return nil
 		default:
-			if time.Now().After(deadline) {
-				return fmt.Errorf("lorn: invocation did not finish")
+			if err := rt.sleepAwait(ctx, deadline, wait); err != nil {
+				return err
 			}
-			time.Sleep(5 * time.Millisecond)
+			wait = growAwait(wait)
 		}
+	}
+}
+
+func (rt *Runtime) awaitLimit() time.Duration {
+	if rt.cfg != nil && strings.TrimSpace(rt.cfg.Runtime.Await) != "" {
+		d, err := time.ParseDuration(rt.cfg.Runtime.Await)
+		if err == nil && d > 0 {
+			return d
+		}
+	}
+	return 50 * time.Second
+}
+
+func growAwait(wait time.Duration) time.Duration {
+	wait *= 2
+	if wait > time.Second {
+		return time.Second
+	}
+	return wait
+}
+
+func (rt *Runtime) sleepAwait(ctx context.Context, deadline time.Time, wait time.Duration) error {
+	remain := time.Until(deadline)
+	if remain <= 0 {
+		return fmt.Errorf("lorn: invocation did not finish")
+	}
+	if wait > remain {
+		wait = remain
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -357,6 +416,7 @@ func (rt *Runtime) Get(ctx context.Context, scope Scope, id string) (Invocation,
 			ID: s.ID, Seq: s.Seq, Name: s.Name, Role: s.Role, Content: s.Content, Model: s.Model,
 			UserID: s.UserID, EntityID: s.EntityID, Owner: s.Owner, Usage: s.Usage,
 			ParentID: rec.ParentID, ParentType: rec.ParentType, ToolCalls: s.ToolCalls, CallID: s.CallID,
+			CallerClient: s.CallerClient, CallerKind: s.CallerKind,
 		})
 		used = addUsage(used, s.Usage)
 	}
@@ -379,6 +439,10 @@ func (rt *Runtime) Get(ctx context.Context, scope Scope, id string) (Invocation,
 		Usage:          used,
 		ParentID:       rec.ParentID,
 		ParentType:     rec.ParentType,
+		Principal:      identityFromRun(rec).Principal,
+		Caller:         identityFromRun(rec).Caller,
+		Roles:          identityFromRun(rec).Roles,
+		Claims:         identityFromRun(rec).Claims,
 		Steps:          steps,
 	}, nil
 }
@@ -401,10 +465,12 @@ func (rt *Runtime) Trace(ctx context.Context, scope Scope, id string) (Trace, er
 
 // OwnerQuery selects runs by optional owner fields. Empty fields do not filter.
 type OwnerQuery struct {
-	TenantID string
-	UserID   string
-	EntityID string
-	Owner    map[string]string
+	TenantID     string
+	UserID       string
+	EntityID     string
+	Owner        map[string]string
+	CallerClient string
+	CallerKind   string
 }
 
 // Find returns invocations whose stored owner matches the query.
@@ -436,7 +502,26 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 	if loop == nil {
 		loop = DefaultLoop{}
 	}
-	return loop.Run(ctx, rt, rec)
+	ctx = withIdentity(ctx, identityFromRun(rec))
+	ctx = withAttempt(ctx, rec.Attempt)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		if err := rt.keepLease(runCtx, rec); err != nil {
+			cancel()
+		}
+	}()
+	err := loop.Run(runCtx, rt, rec)
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrLeaseLost) {
+		return ErrLeaseLost
+	}
+	return err
 }
 
 // Finish marks the run completed or failed.
@@ -523,7 +608,7 @@ func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name 
 	}
 	var defs []ToolDef
 	if last && rec.ToolPolicy != "" && rec.ToolPolicy != "none" {
-		defs = visibleTools(env.Tools, env.Children.Enabled)
+		defs = visibleTools(env.Tools, env.Children.Enabled, identityFromRun(rec), rt.cfg != nil && rt.cfg.Security.ToolLevels)
 		if len(defs) == 0 && rec.ToolPolicy == "required" {
 			return seq, roll, false, fmt.Errorf("lorn: tool policy required needs a tool")
 		}
@@ -537,7 +622,9 @@ func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name 
 		if !ok {
 			return seq, roll, true, nil
 		}
-		rt.renewLease(ctx, rec)
+		if err := rt.renewLease(ctx, rec); err != nil {
+			return seq, roll, false, err
+		}
 		callMessages := *messages
 		if step.System != "" {
 			callMessages = append(append([]Message{}, *messages...), Message{Role: "system", Content: step.System})
@@ -611,6 +698,11 @@ func (rt *Runtime) recordStep(ctx context.Context, rec RunRecord, step StepRecor
 	step.Owner = rec.Owner
 	step.ParentID = rec.ParentID
 	step.ParentType = rec.ParentType
+	step.CallerClient = rec.CallerClient
+	step.CallerKind = rec.CallerKind
+	if err := rt.guard(ctx, rec.ID); err != nil {
+		return Usage{}, err
+	}
 	if err := rt.mem.AppendStep(ctx, step); err != nil {
 		return Usage{}, err
 	}
@@ -650,6 +742,9 @@ func firstNonEmpty(values ...string) string {
 }
 
 func (rt *Runtime) finishRun(ctx context.Context, rec RunRecord, hist Scope, withContext bool, remembered []Message, roll Usage) error {
+	if err := rt.guard(ctx, rec.ID); err != nil {
+		return err
+	}
 	if withContext {
 		if store, ok := rt.mem.(ContextStore); ok {
 			if err := store.Remember(ctx, hist, rec.ConversationID, rec.ID, remembered); err != nil {
@@ -685,19 +780,53 @@ func (rt *Runtime) allowModel(ctx context.Context, rec RunRecord) (bool, error) 
 	return n <= rec.TreeBudget, nil
 }
 
-func (rt *Runtime) renewLease(ctx context.Context, rec RunRecord) {
+func (rt *Runtime) renewLease(ctx context.Context, rec RunRecord) error {
 	type renewer interface {
 		Renew(context.Context, string, int64) error
 	}
 	r, ok := rt.async.(renewer)
 	if !ok {
-		return
+		return nil
 	}
 	sec := rec.LeaseSeconds
 	if sec <= 0 {
 		sec = 30
 	}
-	_ = r.Renew(ctx, rec.ID, time.Now().Add(time.Duration(sec)*time.Second).Unix())
+	return r.Renew(ctx, rec.ID, time.Now().Add(time.Duration(sec)*time.Second).Unix())
+}
+
+func (rt *Runtime) keepLease(ctx context.Context, rec RunRecord) error {
+	sec := rec.LeaseSeconds
+	if sec <= 0 {
+		sec = 30
+	}
+	every := time.Duration(sec) * time.Second / 3
+	if every < 15*time.Millisecond {
+		every = 15 * time.Millisecond
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := rt.renewLease(ctx, rec); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (rt *Runtime) guard(ctx context.Context, id string) error {
+	type guarder interface {
+		Guard(context.Context, string) error
+	}
+	g, ok := rt.async.(guarder)
+	if !ok {
+		return nil
+	}
+	return g.Guard(ctx, id)
 }
 
 func (rt *Runtime) prepareFence(ctx context.Context, rec *RunRecord, model string) error {
@@ -858,6 +987,7 @@ func (rt *Runtime) callerScope(id Identity) Scope {
 	if rt.Auth == nil {
 		return Scope{}
 	}
+	id = id.normalized()
 	return Scope{
 		OrganizationID: id.OrganizationID,
 		TenantID:       id.TenantID,

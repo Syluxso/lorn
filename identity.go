@@ -3,16 +3,23 @@ package lorn
 import (
 	"context"
 	"crypto/subtle"
-	"fmt"
 	"strings"
 )
 
-// Identity is optional. Empty fields mean the turn has no tenant and no user.
+// Identity is the host's account of one caller.
+// Principal is the party the agent acts as. Caller is who started the run.
+// Roles and Claims are facts from the host. Lorn stores them and does not interpret them.
+// OrganizationID, TenantID, UserID, and Operator mirror the principal so older callers keep working.
+// Operator true is the platform flag.
 type Identity struct {
 	OrganizationID string
 	TenantID       string
 	UserID         string
 	Operator       bool
+	Principal      Principal
+	Caller         Caller
+	Roles          []string
+	Claims         map[string]string
 }
 
 // Empty reports that no identity was supplied.
@@ -40,7 +47,7 @@ type TokenAuth struct {
 func (a TokenAuth) Identify(_ context.Context, authorization string) (Identity, error) {
 	const prefix = "Bearer "
 	if !strings.HasPrefix(authorization, prefix) {
-		return Identity{}, fmt.Errorf("lorn: unauthorized")
+		return Identity{}, ErrUnauthenticated
 	}
 	token := strings.TrimPrefix(authorization, prefix)
 	var matched Identity
@@ -56,7 +63,7 @@ func (a TokenAuth) Identify(_ context.Context, authorization string) (Identity, 
 		}
 	}
 	if !ok {
-		return Identity{}, fmt.Errorf("lorn: unauthorized")
+		return Identity{}, ErrUnauthenticated
 	}
 	return matched, nil
 }

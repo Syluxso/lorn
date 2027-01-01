@@ -16,6 +16,7 @@ func TestKafkaTurn(t *testing.T) {
 	defer cluster.Close()
 
 	ctx := context.Background()
+	t.Setenv("LORN_QUEUE_KEY", "test-queue-key")
 	cfg := testConfig(t)
 	cfg.Async.Driver = "kafka"
 	cfg.Async.Brokers = strings.Join(cluster.ListenAddrs(), ",")

@@ -47,7 +47,7 @@ func Handler(rt *Runtime) http.Handler {
 		}
 		id, err := rt.identify(r)
 		if err != nil {
-			writeErr(w, http.StatusUnauthorized, err)
+			writeAuthErr(w, err)
 			return
 		}
 		scope := rt.callerScope(id)
@@ -76,7 +76,7 @@ func Handler(rt *Runtime) http.Handler {
 	mux.HandleFunc("GET /v1/invocations/{id}/trace", func(w http.ResponseWriter, r *http.Request) {
 		id, err := rt.identify(r)
 		if err != nil {
-			writeErr(w, http.StatusUnauthorized, err)
+			writeAuthErr(w, err)
 			return
 		}
 		trace, err := rt.Trace(r.Context(), rt.callerScope(id), r.PathValue("id"))
@@ -89,7 +89,7 @@ func Handler(rt *Runtime) http.Handler {
 	mux.HandleFunc("GET /v1/invocations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, err := rt.identify(r)
 		if err != nil {
-			writeErr(w, http.StatusUnauthorized, err)
+			writeAuthErr(w, err)
 			return
 		}
 		turn, err := rt.Get(r.Context(), rt.callerScope(id), r.PathValue("id"))
@@ -169,6 +169,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func writeAuthErr(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	if errors.Is(err, ErrUnauthenticated) {
+		status = http.StatusUnauthorized
+	}
+	if errors.Is(err, ErrForbidden) {
+		status = http.StatusForbidden
+	}
+	writeErr(w, status, err)
 }
 
 // Serve starts the API on addr, for example ":8080".

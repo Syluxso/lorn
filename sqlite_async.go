@@ -179,6 +179,9 @@ func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 		{"max_child_depth", "INTEGER NOT NULL DEFAULT 0"},
 		{"max_children", "INTEGER NOT NULL DEFAULT 0"},
 		{"tree_budget", "INTEGER NOT NULL DEFAULT 0"},
+		{"caller_client", "TEXT NOT NULL DEFAULT ''"},
+		{"caller_kind", "TEXT NOT NULL DEFAULT ''"},
+		{"party", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var found string
 		err := s.db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('runs') WHERE name = ?`, col.name).Scan(&found)
@@ -198,9 +201,9 @@ func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 // Enqueue inserts a queued run.
 func (s *SQLiteAsync) Enqueue(ctx context.Context, rec RunRecord) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO runs (id, invocation, status, input, model, organization_id, tenant_id, user_id, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, parent_id, parent_type, inherited, conversation_id, depth, tree_id, tree_calls, max_attempts, lease_seconds, lease_until, worker_id, attempt, text_protocol, fence, max_child_depth, max_children, tree_budget)
-VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Invocation, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Mode, contextString(rec.Context), rec.MaxLoops, rec.ToolPolicy, rec.EntityID, encodeOwner(rec.Owner), rec.Compression, rec.CompressionLimit, rec.UsageDriver, rec.ParentID, rec.ParentType, encodeMessages(rec.Inherited), rec.ConversationID, rec.Depth, rec.TreeID, rec.TreeCalls, rec.MaxAttempts, rec.LeaseSeconds, rec.LeaseUntil, rec.WorkerID, rec.Attempt, boolInt(rec.TextProtocol), rec.Fence, rec.MaxChildDepth, rec.MaxChildren, rec.TreeBudget)
+INSERT INTO runs (id, invocation, status, input, model, organization_id, tenant_id, user_id, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, parent_id, parent_type, inherited, conversation_id, depth, tree_id, tree_calls, max_attempts, lease_seconds, lease_until, worker_id, attempt, text_protocol, fence, max_child_depth, max_children, tree_budget, caller_client, caller_kind, party)
+VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Invocation, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Mode, contextString(rec.Context), rec.MaxLoops, rec.ToolPolicy, rec.EntityID, encodeOwner(rec.Owner), rec.Compression, rec.CompressionLimit, rec.UsageDriver, rec.ParentID, rec.ParentType, encodeMessages(rec.Inherited), rec.ConversationID, rec.Depth, rec.TreeID, rec.TreeCalls, rec.MaxAttempts, rec.LeaseSeconds, rec.LeaseUntil, rec.WorkerID, rec.Attempt, boolInt(rec.TextProtocol), rec.Fence, rec.MaxChildDepth, rec.MaxChildren, rec.TreeBudget, rec.CallerClient, rec.CallerKind, encodeParty(rec))
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite enqueue: %w", err)
 	}
@@ -313,10 +316,90 @@ func (s *SQLiteAsync) ClaimID(ctx context.Context, id string) (RunRecord, error)
 	return rec, nil
 }
 
+// claimReady claims id when it is queued, or running with an expired lease.
+func (s *SQLiteAsync) claimReady(ctx context.Context, id string) (RunRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rec, err := getRun(ctx, tx, id)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	now := time.Now().Unix()
+	expired := rec.Status == "running" && rec.LeaseUntil > 0 && rec.LeaseUntil < now
+	if expired && rec.Attempt >= rec.MaxAttempts {
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET status = 'failed', error = 'lorn: lease expired' WHERE id = ?`, id); err != nil {
+			return RunRecord{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return RunRecord{}, err
+		}
+		return RunRecord{}, fmt.Errorf("lorn: lease expired")
+	}
+	if rec.Status != "queued" && !expired {
+		return RunRecord{}, fmt.Errorf("lorn: child invocation is not queued")
+	}
+	if expired && rec.Attempt >= rec.MaxAttempts {
+		return RunRecord{}, fmt.Errorf("lorn: lease expired")
+	}
+	if err := markRunning(ctx, tx, id, workerFrom(ctx), now); err != nil {
+		return RunRecord{}, err
+	}
+	out, err := getRun(ctx, tx, id)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RunRecord{}, err
+	}
+	return out, nil
+}
+
 // Renew extends the lease for one running invocation.
 func (s *SQLiteAsync) Renew(ctx context.Context, id string, until int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE runs SET lease_until = ? WHERE id = ?`, until, id)
-	return err
+	attempt := attemptFrom(ctx)
+	worker := workerFrom(ctx)
+	var res sql.Result
+	var err error
+	if attempt > 0 {
+		res, err = s.db.ExecContext(ctx, `UPDATE runs SET lease_until = ? WHERE id = ? AND attempt = ? AND worker_id = ?`, until, id, attempt, worker)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE runs SET lease_until = ? WHERE id = ?`, until, id)
+	}
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+// Guard reports whether this worker still owns the run.
+func (s *SQLiteAsync) Guard(ctx context.Context, id string) error {
+	attempt := attemptFrom(ctx)
+	if attempt <= 0 {
+		return nil
+	}
+	var got int
+	var worker, status string
+	err := s.db.QueryRowContext(ctx, `SELECT attempt, worker_id, status FROM runs WHERE id = ?`, id).Scan(&got, &worker, &status)
+	if err == sql.ErrNoRows {
+		return ErrLeaseLost
+	}
+	if err != nil {
+		return err
+	}
+	if status != "running" || got != attempt || worker != workerFrom(ctx) {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 // ChargeTree adds one model call on the tree root and returns the new count.
@@ -344,8 +427,26 @@ func (s *SQLiteAsync) CountChildren(ctx context.Context, id string) (int, error)
 
 // Complete marks a run completed or failed.
 func (s *SQLiteAsync) Complete(ctx context.Context, id, status, errText string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE runs SET status = ?, error = ? WHERE id = ?`, status, errText, id)
-	return err
+	attempt := attemptFrom(ctx)
+	worker := workerFrom(ctx)
+	var res sql.Result
+	var err error
+	if attempt > 0 {
+		res, err = s.db.ExecContext(ctx, `UPDATE runs SET status = ?, error = ? WHERE id = ? AND attempt = ? AND worker_id = ?`, status, errText, id, attempt, worker)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE runs SET status = ?, error = ? WHERE id = ?`, status, errText, id)
+	}
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if attempt > 0 && n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 // Get loads one run.
@@ -370,13 +471,13 @@ type rowQuery interface {
 func getRun(ctx context.Context, q rowQuery, id string) (RunRecord, error) {
 	var rec RunRecord
 	var org, tenant, user sql.NullString
-	var context, owner, inherited string
+	var context, owner, inherited, party string
 	var textProtocol int
 	err := q.QueryRowContext(ctx, `
-SELECT id, invocation, status, input, model, organization_id, tenant_id, user_id, error, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, input_tokens, output_tokens, total_tokens, parent_id, parent_type, inherited, conversation_id, depth, tree_id, tree_calls, max_attempts, lease_seconds, lease_until, worker_id, attempt, text_protocol, fence, max_child_depth, max_children, tree_budget
+SELECT id, invocation, status, input, model, organization_id, tenant_id, user_id, error, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, input_tokens, output_tokens, total_tokens, parent_id, parent_type, inherited, conversation_id, depth, tree_id, tree_calls, max_attempts, lease_seconds, lease_until, worker_id, attempt, text_protocol, fence, max_child_depth, max_children, tree_budget, caller_client, caller_kind, party
 FROM runs WHERE id = ?`, id).Scan(
 		&rec.ID, &rec.Invocation, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error, &rec.Mode, &context, &rec.MaxLoops, &rec.ToolPolicy, &rec.EntityID, &owner, &rec.Compression, &rec.CompressionLimit, &rec.UsageDriver, &rec.Usage.Input, &rec.Usage.Output, &rec.Usage.Total, &rec.ParentID, &rec.ParentType, &inherited,
-		&rec.ConversationID, &rec.Depth, &rec.TreeID, &rec.TreeCalls, &rec.MaxAttempts, &rec.LeaseSeconds, &rec.LeaseUntil, &rec.WorkerID, &rec.Attempt, &textProtocol, &rec.Fence, &rec.MaxChildDepth, &rec.MaxChildren, &rec.TreeBudget)
+		&rec.ConversationID, &rec.Depth, &rec.TreeID, &rec.TreeCalls, &rec.MaxAttempts, &rec.LeaseSeconds, &rec.LeaseUntil, &rec.WorkerID, &rec.Attempt, &textProtocol, &rec.Fence, &rec.MaxChildDepth, &rec.MaxChildren, &rec.TreeBudget, &rec.CallerClient, &rec.CallerKind, &party)
 	if err != nil {
 		return RunRecord{}, err
 	}
@@ -387,6 +488,7 @@ FROM runs WHERE id = ?`, id).Scan(
 	rec.Owner = decodeOwner(owner)
 	rec.Inherited = decodeMessages(inherited)
 	rec.TextProtocol = textProtocol != 0
+	decodeParty(party, &rec)
 	return rec, nil
 }
 
@@ -427,6 +529,12 @@ ORDER BY created_at, id`, q.TenantID, q.TenantID, q.UserID, q.UserID, q.EntityID
 		rec, err := getRun(ctx, s.db, id)
 		if err != nil {
 			return nil, err
+		}
+		if q.CallerClient != "" && rec.CallerClient != q.CallerClient {
+			continue
+		}
+		if q.CallerKind != "" && rec.CallerKind != q.CallerKind {
+			continue
 		}
 		if !ownerMatch(rec.Owner, q.Owner) {
 			continue

@@ -43,6 +43,7 @@ type ModelSpec struct {
 	Driver       string `yaml:"driver"`
 	BaseURL      string `yaml:"baseUrl"`
 	APIKeyEnv    string `yaml:"apiKeyEnv"`
+	APIKey       string `yaml:"-"`
 	Model        string `yaml:"model"`
 	Timeout      string `yaml:"timeout"`
 	TextProtocol bool   `yaml:"textProtocol"`
@@ -55,6 +56,12 @@ type RuntimeConfig struct {
 	Interval    string `yaml:"interval"`
 	Lease       string `yaml:"lease"`
 	MaxAttempts int    `yaml:"maxAttempts"`
+	Await       string `yaml:"await"`
+}
+
+// SecurityConfig holds optional host rules. ToolLevels is off by default.
+type SecurityConfig struct {
+	ToolLevels bool `yaml:"toolLevels"`
 }
 
 // HTTPConfig sets server limits. Zero values use the defaults.
@@ -82,6 +89,7 @@ type Config struct {
 	Compression   CompressionConfig         `yaml:"compression"`
 	Usage         UsageConfig               `yaml:"usage"`
 	HTTP          HTTPConfig                `yaml:"http"`
+	Security      SecurityConfig            `yaml:"security"`
 }
 
 // DefaultConfig is the zero-setup local path. Both drivers are SQLite.
@@ -91,7 +99,7 @@ func DefaultConfig() Config {
 	return Config{
 		Async:       DriverConfig{Driver: "sqlite", DSN: "lorn-async.db"},
 		Memory:      DriverConfig{Driver: "sqlite", DSN: "lorn.db"},
-		Runtime:     RuntimeConfig{Driver: "none", Interval: "250ms", Lease: "30s", MaxAttempts: 3},
+		Runtime:     RuntimeConfig{Driver: "none", Interval: "250ms", Lease: "30s", MaxAttempts: 3, Await: "50s"},
 		HTTP:        HTTPConfig{HeaderTimeout: "5s", ReadTimeout: "15s", WriteTimeout: "60s", IdleTimeout: "60s", MaxBytes: 1 << 20},
 		Compression: CompressionConfig{Driver: "none"},
 		Usage:       UsageConfig{Driver: "none", Missing: "ignore", Fields: []string{"input", "output", "total"}},
@@ -154,6 +162,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.Runtime.MaxAttempts == 0 {
 		cfg.Runtime.MaxAttempts = 3
+	}
+	if cfg.Runtime.Await == "" {
+		cfg.Runtime.Await = "50s"
 	}
 	if cfg.HTTP.HeaderTimeout == "" {
 		cfg.HTTP.HeaderTimeout = "5s"

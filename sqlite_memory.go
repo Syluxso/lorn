@@ -64,15 +64,17 @@ CREATE TABLE IF NOT EXISTS steps (
 		{"total_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"tool_calls", "TEXT NOT NULL DEFAULT ''"},
 		{"call_id", "TEXT NOT NULL DEFAULT ''"},
+		{"caller_client", "TEXT NOT NULL DEFAULT ''"},
+		{"caller_kind", "TEXT NOT NULL DEFAULT ''"},
 	})
 }
 
 // AppendStep stores one step.
 func (m *SQLiteMemory) AppendStep(ctx context.Context, step StepRecord) error {
 	_, err := m.db.ExecContext(ctx, `
-INSERT INTO steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		step.ID, step.InvocationID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total, encodeCalls(step.ToolCalls), step.CallID)
+INSERT INTO steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id, caller_client, caller_kind)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		step.ID, step.InvocationID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total, encodeCalls(step.ToolCalls), step.CallID, step.CallerClient, step.CallerKind)
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite step: %w", err)
 	}
@@ -82,7 +84,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 // Steps lists steps for one turn in order.
 func (m *SQLiteMemory) Steps(ctx context.Context, scope Scope, turnID string) ([]StepRecord, error) {
 	rows, err := m.db.QueryContext(ctx, `
-SELECT id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id
+SELECT id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens, tool_calls, call_id, caller_client, caller_kind
 FROM steps WHERE turn_id = ? ORDER BY seq`, turnID)
 	if err != nil {
 		return nil, err
@@ -92,7 +94,7 @@ FROM steps WHERE turn_id = ? ORDER BY seq`, turnID)
 	for rows.Next() {
 		var s StepRecord
 		var owner, calls string
-		if err := rows.Scan(&s.ID, &s.InvocationID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total, &calls, &s.CallID); err != nil {
+		if err := rows.Scan(&s.ID, &s.InvocationID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total, &calls, &s.CallID, &s.CallerClient, &s.CallerKind); err != nil {
 			return nil, err
 		}
 		s.Owner = decodeOwner(owner)

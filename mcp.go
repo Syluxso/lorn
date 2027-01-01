@@ -53,6 +53,18 @@ func ServeStdio(ctx context.Context, rt *Runtime, in io.Reader, out io.Writer) e
 }
 
 func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization string) (int, any) {
+	if rt.Auth != nil && req.Method != "" {
+		if _, err := rt.identifyHeader(ctx, authorization); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, ErrUnauthenticated) {
+				status = http.StatusUnauthorized
+			}
+			if errors.Is(err, ErrForbidden) {
+				status = http.StatusForbidden
+			}
+			return status, map[string]string{"error": err.Error()}
+		}
+	}
 	switch req.Method {
 	case "initialize":
 		return http.StatusOK, mcpResult(req.ID, map[string]any{
@@ -98,7 +110,14 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 		_ = json.Unmarshal(call.Arguments, &args)
 		id, err := rt.identifyHeader(ctx, authorization)
 		if err != nil {
-			return http.StatusUnauthorized, map[string]string{"error": err.Error()}
+			status := http.StatusInternalServerError
+			if errors.Is(err, ErrUnauthenticated) {
+				status = http.StatusUnauthorized
+			}
+			if errors.Is(err, ErrForbidden) {
+				status = http.StatusForbidden
+			}
+			return status, map[string]string{"error": err.Error()}
 		}
 		scope := rt.callerScope(id)
 		turnID, err := rt.Enqueue(ctx, EnqueueRequest{

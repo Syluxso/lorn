@@ -71,7 +71,30 @@ func (r Router) Complete(ctx context.Context, req Completion) (CompletionResult,
 		name = "echo"
 	}
 	spec, ok := r.cfg.Models[name]
-	if !ok || spec.Driver == "" || strings.EqualFold(spec.Driver, "echo") {
+	if !ok {
+		spec = ModelSpec{Driver: "echo"}
+	}
+	if hook := lookupModelHook(); hook != nil {
+		if id, has := IdentityFrom(ctx); has {
+			plan, err := hook(ctx, id, name)
+			if err != nil {
+				return CompletionResult{}, err
+			}
+			if plan.Driver != "" {
+				spec.Driver = plan.Driver
+			}
+			if plan.Model != "" {
+				spec.Model = plan.Model
+			}
+			if plan.APIKey != "" {
+				spec.APIKey = plan.APIKey
+			}
+			if plan.BaseURL != "" {
+				spec.BaseURL = plan.BaseURL
+			}
+		}
+	}
+	if spec.Driver == "" || strings.EqualFold(spec.Driver, "echo") {
 		return Echo{}.Complete(ctx, req)
 	}
 	open, found := lookupLLM(spec.Driver)
@@ -312,8 +335,8 @@ func doModel(ctx context.Context, spec ModelSpec, path string, raw []byte, auth 
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	key := ""
-	if spec.APIKeyEnv != "" {
+	key := spec.APIKey
+	if key == "" && spec.APIKeyEnv != "" {
 		key = os.Getenv(spec.APIKeyEnv)
 	}
 	switch auth {

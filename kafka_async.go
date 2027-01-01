@@ -2,9 +2,12 @@ package lorn
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,21 +20,33 @@ const (
 	defaultKafkaGroup = "lorn"
 )
 
-// Kafka is the async driver that stores each run as one Kafka record.
-// Get reads the runs this process has enqueued. The topic is the queue.
+// Kafka carries a run-this message. Run status lives in the shared store.
+// Get reads that store, so another process can see the run.
 type Kafka struct {
-	cl      *kgo.Client
-	mu      sync.Mutex
-	runs    map[string]RunRecord
-	claimed map[string]*kgo.Record
+	cl    *kgo.Client
+	store *SQLiteAsync
+	topic string
+	key   []byte
+	mu    sync.Mutex
+	held  map[string]*kgo.Record
 }
 
-// OpenKafka connects to the brokers in cfg. Brokers is required.
+type kafkaMsg struct {
+	ID  string `json:"id"`
+	Sig string `json:"sig"`
+}
+
+// OpenKafka connects to the brokers in cfg. Brokers and LORN_QUEUE_KEY are required.
 // Topic defaults to lorn.runs. Group defaults to lorn.
+// cfg.DSN is the shared run store. Empty uses lorn-async.db.
 func OpenKafka(ctx context.Context, cfg DriverConfig) (*Kafka, error) {
 	brokers := splitBrokers(cfg.Brokers)
 	if len(brokers) == 0 {
 		return nil, fmt.Errorf("lorn: kafka async driver needs brokers")
+	}
+	key := strings.TrimSpace(os.Getenv("LORN_QUEUE_KEY"))
+	if key == "" {
+		return nil, fmt.Errorf("lorn: kafka async driver needs LORN_QUEUE_KEY")
 	}
 	topic := strings.TrimSpace(cfg.Topic)
 	if topic == "" {
@@ -40,6 +55,14 @@ func OpenKafka(ctx context.Context, cfg DriverConfig) (*Kafka, error) {
 	group := strings.TrimSpace(cfg.Group)
 	if group == "" {
 		group = defaultKafkaGroup
+	}
+	dsn := strings.TrimSpace(cfg.DSN)
+	if dsn == "" {
+		dsn = "lorn-async.db"
+	}
+	store, err := OpenSQLiteAsync(ctx, dsn)
+	if err != nil {
+		return nil, err
 	}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
@@ -52,43 +75,49 @@ func OpenKafka(ctx context.Context, cfg DriverConfig) (*Kafka, error) {
 		kgo.AllowAutoTopicCreation(),
 	)
 	if err != nil {
+		_ = store.Close()
 		return nil, fmt.Errorf("lorn: kafka: %w", err)
 	}
-	_ = ctx
 	return &Kafka{
-		cl:      cl,
-		runs:    map[string]RunRecord{},
-		claimed: map[string]*kgo.Record{},
+		cl:    cl,
+		store: store,
+		topic: topic,
+		key:   []byte(key),
+		held:  map[string]*kgo.Record{},
 	}, nil
 }
 
-// Close closes the Kafka client.
+// Close closes the Kafka client and the shared run store.
 func (k *Kafka) Close() error {
 	k.cl.Close()
-	return nil
+	return k.store.Close()
 }
 
-// Enqueue writes one queued run to the topic.
+// Enqueue writes the run to the shared store and a signed id to the topic.
 func (k *Kafka) Enqueue(ctx context.Context, rec RunRecord) error {
-	rec.Status = "queued"
-	raw, err := json.Marshal(rec)
+	if err := k.store.Enqueue(ctx, rec); err != nil {
+		return err
+	}
+	saved, err := k.store.Get(ctx, Scope{}, rec.ID)
 	if err != nil {
 		return err
 	}
-	err = k.cl.ProduceSync(ctx, &kgo.Record{Key: []byte(rec.ID), Value: raw}).FirstErr()
+	raw, err := json.Marshal(kafkaMsg{ID: rec.ID, Sig: signRecord(k.key, saved)})
 	if err != nil {
+		return err
+	}
+	if err := k.cl.ProduceSync(ctx, &kgo.Record{Key: []byte(rec.ID), Value: raw}).FirstErr(); err != nil {
 		return fmt.Errorf("lorn: kafka enqueue: %w", err)
 	}
-	k.mu.Lock()
-	k.runs[rec.ID] = rec
-	k.mu.Unlock()
 	return nil
 }
 
-// Claim returns the next queued run. It waits while this process has queued runs.
+// Claim reads the next signed id and claims that row in the shared store.
+// A malformed message goes to the dead-letter topic and is committed.
+// An unsigned or altered record is committed and never run.
 func (k *Kafka) Claim(ctx context.Context) (RunRecord, error) {
 	wait := 40 * time.Millisecond
-	if k.hasQueued() {
+	if k.hasQueued(ctx) {
 		wait = 5 * time.Second
 	}
 	deadline := time.Now().Add(wait)
@@ -108,54 +137,77 @@ func (k *Kafka) Claim(ctx context.Context) (RunRecord, error) {
 			return RunRecord{}, err
 		}
 		if rec == nil {
-			if !k.hasQueued() {
+			if !k.hasQueued(ctx) {
 				return RunRecord{}, ErrEmpty
 			}
 			continue
 		}
-		var run RunRecord
-		if err := json.Unmarshal(rec.Value, &run); err != nil {
-			return RunRecord{}, fmt.Errorf("lorn: kafka claim: %w", err)
+		var msg kafkaMsg
+		if err := json.Unmarshal(rec.Value, &msg); err != nil || msg.ID == "" || msg.Sig == "" {
+			reason := "lorn: kafka claim: malformed record"
+			if err != nil {
+				reason = err.Error()
+			}
+			_ = k.deadLetter(ctx, rec, reason)
+			continue
 		}
-		k.mu.Lock()
-		prev, seen := k.runs[run.ID]
-		k.mu.Unlock()
-		if seen && (prev.Status == "completed" || prev.Status == "failed") {
+		run, err := k.store.Get(ctx, Scope{}, msg.ID)
+		if err != nil || !sigMatch(k.key, run, msg.Sig) {
+			_ = k.deadLetter(ctx, rec, "lorn: kafka claim: bad signature")
+			continue
+		}
+		if run.Status == "completed" || run.Status == "failed" {
 			_ = k.cl.CommitRecords(ctx, rec)
 			continue
 		}
-		run.Status = "running"
-		run.Attempt++
-		run.WorkerID = workerFrom(ctx)
-		if run.LeaseSeconds <= 0 {
-			run.LeaseSeconds = 30
+		claimed, err := k.store.claimReady(ctx, run.ID)
+		if err != nil {
+			_ = k.cl.CommitRecords(ctx, rec)
+			continue
 		}
-		run.LeaseUntil = time.Now().Add(time.Duration(run.LeaseSeconds) * time.Second).Unix()
 		saved := *rec
 		k.mu.Lock()
-		k.runs[run.ID] = run
-		k.claimed[run.ID] = &saved
+		k.held[run.ID] = &saved
 		k.mu.Unlock()
-		return run, nil
+		return claimed, nil
 	}
+}
+
+func (k *Kafka) deadLetter(ctx context.Context, rec *kgo.Record, reason string) error {
+	dlq := &kgo.Record{
+		Topic: k.topic + ".dlq",
+		Key:   rec.Key,
+		Value: rec.Value,
+		Headers: []kgo.RecordHeader{{
+			Key:   "error",
+			Value: []byte(reason),
+		}},
+	}
+	if err := k.cl.ProduceSync(ctx, dlq).FirstErr(); err != nil {
+		return err
+	}
+	return k.cl.CommitRecords(ctx, rec)
+}
+
+func sigMatch(key []byte, rec RunRecord, sig string) bool {
+	want, err := hex.DecodeString(signRecord(key, rec))
+	got, err2 := hex.DecodeString(sig)
+	if err != nil || err2 != nil || len(want) != len(got) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(want, got) == 1
 }
 
 // Complete stores the terminal status and commits the claimed record.
 func (k *Kafka) Complete(ctx context.Context, id, status, errText string) error {
-	k.mu.Lock()
-	rec, ok := k.runs[id]
-	msg := k.claimed[id]
-	if ok {
-		rec.Status = status
-		rec.Error = errText
-		k.runs[id] = rec
+	if err := k.store.Complete(ctx, id, status, errText); err != nil {
+		return err
 	}
-	delete(k.claimed, id)
+	k.mu.Lock()
+	msg := k.held[id]
+	delete(k.held, id)
 	k.mu.Unlock()
 	if msg == nil {
-		if !ok {
-			return fmt.Errorf("lorn: kafka run %s is not claimed", id)
-		}
 		return nil
 	}
 	if err := k.cl.CommitRecords(ctx, msg); err != nil {
@@ -164,138 +216,48 @@ func (k *Kafka) Complete(ctx context.Context, id, status, errText string) error 
 	return nil
 }
 
-// SaveUsage stores the roll-up token count on the in-process run.
-func (k *Kafka) SaveUsage(_ context.Context, id string, usage Usage) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	rec, ok := k.runs[id]
-	if !ok {
-		return fmt.Errorf("lorn: run %s not found", id)
-	}
-	rec.Usage = usage
-	k.runs[id] = rec
-	return nil
+func (k *Kafka) SaveUsage(ctx context.Context, id string, usage Usage) error {
+	return k.store.SaveUsage(ctx, id, usage)
 }
 
-// Find lists runs this process enqueued that match the owner query.
-func (k *Kafka) Find(_ context.Context, scope Scope, q OwnerQuery) ([]RunRecord, error) {
-	if scope.Limited && !scope.Operator {
-		if q.TenantID != "" && q.TenantID != scope.TenantID {
-			return nil, nil
-		}
-		if q.UserID != "" && q.UserID != scope.UserID {
-			return nil, nil
-		}
-		q.TenantID = scope.TenantID
-		q.UserID = scope.UserID
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	var out []RunRecord
-	for _, rec := range k.runs {
-		if q.TenantID != "" && rec.TenantID != q.TenantID {
-			continue
-		}
-		if q.UserID != "" && rec.UserID != q.UserID {
-			continue
-		}
-		if q.EntityID != "" && rec.EntityID != q.EntityID {
-			continue
-		}
-		if !ownerMatch(rec.Owner, q.Owner) {
-			continue
-		}
-		if !scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
-			continue
-		}
-		out = append(out, rec)
-	}
-	return out, nil
+func (k *Kafka) Find(ctx context.Context, scope Scope, q OwnerQuery) ([]RunRecord, error) {
+	return k.store.Find(ctx, scope, q)
 }
 
-// Get loads a run this process has enqueued.
 func (k *Kafka) Get(ctx context.Context, scope Scope, id string) (RunRecord, error) {
-	_ = ctx
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	rec, ok := k.runs[id]
-	if !ok || !scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
-		return RunRecord{}, ErrNotFound
-	}
-	return rec, nil
+	return k.store.Get(ctx, scope, id)
 }
 
-func (k *Kafka) Renew(_ context.Context, id string, until int64) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	rec, ok := k.runs[id]
-	if !ok {
-		return ErrNotFound
-	}
-	rec.LeaseUntil = until
-	k.runs[id] = rec
-	return nil
+func (k *Kafka) Renew(ctx context.Context, id string, until int64) error {
+	return k.store.Renew(ctx, id, until)
 }
 
-func (k *Kafka) ChargeTree(_ context.Context, treeID string) (int, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	rec, ok := k.runs[treeID]
-	if !ok {
-		return 0, ErrNotFound
-	}
-	rec.TreeCalls++
-	k.runs[treeID] = rec
-	return rec.TreeCalls, nil
+func (k *Kafka) ChargeTree(ctx context.Context, treeID string) (int, error) {
+	return k.store.ChargeTree(ctx, treeID)
 }
 
-func (k *Kafka) SaveFence(_ context.Context, id, fence string) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	rec, ok := k.runs[id]
-	if !ok {
-		return ErrNotFound
-	}
-	rec.TextProtocol = true
-	rec.Fence = fence
-	k.runs[id] = rec
-	return nil
+func (k *Kafka) SaveFence(ctx context.Context, id, fence string) error {
+	return k.store.SaveFence(ctx, id, fence)
 }
 
-func (k *Kafka) CountChildren(_ context.Context, id string) (int, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	n := 0
-	for _, rec := range k.runs {
-		if rec.ParentID == id {
-			n++
-		}
-	}
-	return n, nil
+func (k *Kafka) CountChildren(ctx context.Context, id string) (int, error) {
+	return k.store.CountChildren(ctx, id)
 }
 
 func (k *Kafka) ClaimID(ctx context.Context, id string) (RunRecord, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	rec, ok := k.runs[id]
-	if !ok || rec.Status != "queued" {
-		return RunRecord{}, fmt.Errorf("lorn: child invocation is not queued")
-	}
-	rec.Status = "running"
-	rec.Attempt++
-	rec.WorkerID = workerFrom(ctx)
-	if rec.LeaseSeconds <= 0 {
-		rec.LeaseSeconds = 30
-	}
-	rec.LeaseUntil = time.Now().Add(time.Duration(rec.LeaseSeconds) * time.Second).Unix()
-	k.runs[id] = rec
-	return rec, nil
+	return k.store.ClaimID(ctx, id)
 }
 
-func (k *Kafka) hasQueued() bool {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	for _, rec := range k.runs {
+func (k *Kafka) Guard(ctx context.Context, id string) error {
+	return k.store.Guard(ctx, id)
+}
+
+func (k *Kafka) hasQueued(ctx context.Context) bool {
+	rows, err := k.store.Find(ctx, Scope{}, OwnerQuery{})
+	if err != nil {
+		return false
+	}
+	for _, rec := range rows {
 		if rec.Status == "queued" {
 			return true
 		}
