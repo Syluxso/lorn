@@ -89,11 +89,11 @@ VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 	return nil
 }
 
-// Claim takes the oldest queued run, or a running run whose lease expired.
-// A row past maxAttempts is failed with "lorn: lease expired".
-// With Lock, two workers never take the same row.
-func (s *Store) Claim(ctx context.Context) (core.RunRecord, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// claimTx does the work of Claim inside one transaction.
+func (s *Store) claimTx(ctx context.Context) (core.RunRecord, error) {
+	// The transaction itself is never cancelled: a cancelled statement returns the
+	// context error and the deferred Rollback runs here, not on database/sql's own goroutine.
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return core.RunRecord{}, err
 	}
@@ -132,6 +132,14 @@ ORDER BY created_at, id LIMIT 1`+s.skipLocked()), now).Scan(&id)
 	return rec, nil
 }
 
+// Claim takes the oldest queued run, or a running run whose lease expired.
+// A row past maxAttempts is failed with "lorn: lease expired".
+// With Lock, two workers never take the same row.
+func (s *Store) Claim(ctx context.Context) (core.RunRecord, error) {
+	rec, err := s.claimTx(ctx)
+	return rec, txErr(ctx, err)
+}
+
 func (s *Store) markRunning(ctx context.Context, tx *sql.Tx, id, worker string, now int64) error {
 	var lease int
 	if err := tx.QueryRowContext(ctx, s.q(`SELECT lease_seconds FROM {runs} WHERE id = ?`), id).Scan(&lease); err != nil {
@@ -157,9 +165,11 @@ WHERE id = ? AND (status = 'queued' OR status = 'running')`), until, worker, id)
 	return nil
 }
 
-// ClaimID marks one queued run running. It does not take a different row.
-func (s *Store) ClaimID(ctx context.Context, id string) (core.RunRecord, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// claimIDTx does the work of ClaimID inside one transaction.
+func (s *Store) claimIDTx(ctx context.Context, id string) (core.RunRecord, error) {
+	// The transaction itself is never cancelled: a cancelled statement returns the
+	// context error and the deferred Rollback runs here, not on database/sql's own goroutine.
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return core.RunRecord{}, err
 	}
@@ -188,10 +198,17 @@ func (s *Store) ClaimID(ctx context.Context, id string) (core.RunRecord, error) 
 	return rec, nil
 }
 
-// ClaimReady claims id when it is queued, or running with an expired lease.
-// The Kafka driver uses it for the id a message names.
-func (s *Store) ClaimReady(ctx context.Context, id string) (core.RunRecord, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// ClaimID marks one queued run running. It does not take a different row.
+func (s *Store) ClaimID(ctx context.Context, id string) (core.RunRecord, error) {
+	rec, err := s.claimIDTx(ctx, id)
+	return rec, txErr(ctx, err)
+}
+
+// claimReadyTx does the work of ClaimReady inside one transaction.
+func (s *Store) claimReadyTx(ctx context.Context, id string) (core.RunRecord, error) {
+	// The transaction itself is never cancelled: a cancelled statement returns the
+	// context error and the deferred Rollback runs here, not on database/sql's own goroutine.
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return core.RunRecord{}, err
 	}
@@ -231,6 +248,13 @@ func (s *Store) ClaimReady(ctx context.Context, id string) (core.RunRecord, erro
 		return core.RunRecord{}, err
 	}
 	return out, nil
+}
+
+// ClaimReady claims id when it is queued, or running with an expired lease.
+// The Kafka driver uses it for the id a message names.
+func (s *Store) ClaimReady(ctx context.Context, id string) (core.RunRecord, error) {
+	rec, err := s.claimReadyTx(ctx, id)
+	return rec, txErr(ctx, err)
 }
 
 // Renew extends the lease for one running invocation.
@@ -527,4 +551,14 @@ func OpenStore(ctx context.Context, name, dsn string) (*Store, error) {
 		return nil, fmt.Errorf("lorn: run store %q is not registered: import _ \"github.com/Syluxso/lorn/%s\"", name, name)
 	}
 	return open(ctx, dsn)
+}
+
+// txErr reports a cancelled context instead of sql.ErrTxDone. database/sql rolls a
+// transaction back by itself when its context ends, so the next statement in it
+// fails with ErrTxDone; callers such as the worker must see the cancellation.
+func txErr(ctx context.Context, err error) error {
+	if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }

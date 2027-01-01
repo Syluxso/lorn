@@ -56,7 +56,7 @@ func TestPollerExecutesOneThenStops(t *testing.T) {
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- p.Run(runCtx) }()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second) // the loop stops at success; CI's Windows disks are slow
 	for time.Now().Before(deadline) {
 		inv, err = rt.Get(ctx, lorn.Scope{}, id)
 		if err == nil && inv.Status == "completed" && len(inv.Steps) == 1 && inv.Steps[0].Content == "queued" {
@@ -91,7 +91,7 @@ func TestRuntimeWorkUsesThisRuntime(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- rt.Work(runCtx) }()
 	var inv lorn.Invocation
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second) // the loop stops at success; CI's Windows disks are slow
 	for time.Now().Before(deadline) {
 		inv, err = rt.Get(ctx, lorn.Scope{}, id)
 		if err == nil && inv.Status == "completed" {

@@ -8,6 +8,7 @@ package memsql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -97,6 +98,9 @@ func (m *Store) AppendStep(ctx context.Context, step core.StepRecord) error {
 	var err error
 	if m.d.Share && step.Attempt > 0 {
 		res, err = m.appendShared(ctx, step, args)
+		if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 	} else {
 		res, err = m.db.ExecContext(ctx, m.q(stepInsert), args...)
 	}
@@ -116,7 +120,8 @@ func (m *Store) AppendStep(ctx context.Context, step core.StepRecord) error {
 // appendShared holds a share lock on the fence row, so FenceSteps waits for
 // this write to commit and a raised fence can never let an older step in.
 func (m *Store) appendShared(ctx context.Context, step core.StepRecord, args []any) (sql.Result, error) {
-	tx, err := m.db.BeginTx(ctx, nil)
+	// Never cancelled itself, so a cancelled statement rolls back here, in step.
+	tx, err := m.db.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return nil, err
 	}
