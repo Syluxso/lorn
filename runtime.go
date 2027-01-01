@@ -50,6 +50,9 @@ func openAsync(ctx context.Context, cfg DriverConfig) (Async, error) {
 	case "kafka":
 		return Kafka{Brokers: cfg.Brokers}, nil
 	default:
+		if open, ok := lookupAsync(cfg.Driver); ok {
+			return open(ctx, cfg)
+		}
 		return nil, fmt.Errorf("lorn: unknown async driver %q", cfg.Driver)
 	}
 }
@@ -68,6 +71,9 @@ func openMemory(ctx context.Context, cfg DriverConfig) (Memory, error) {
 		}
 		return OpenPostgresMemory(ctx, cfg.DSN)
 	default:
+		if open, ok := lookupMemory(cfg.Driver); ok {
+			return open(ctx, cfg)
+		}
 		return nil, fmt.Errorf("lorn: unknown memory driver %q", cfg.Driver)
 	}
 }

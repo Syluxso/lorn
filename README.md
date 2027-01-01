@@ -52,7 +52,7 @@ steps:
   reply: {}
 ```
 
-`driver: kafka` selects the Kafka stub. `driver: postgres` on `memory` opens Postgres. Both keep the agent code unchanged.
+`driver: kafka` selects the Kafka stub. `driver: postgres` on `memory` opens Postgres. `RegisterAsync` and `RegisterMemory` add another driver that config can select. The agent loop stays the same.
 
 ## Surfaces
 

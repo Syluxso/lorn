@@ -77,6 +77,31 @@ func TestSQLiteTurnAndLiveRouting(t *testing.T) {
 	}
 }
 
+func TestTurnNameChoosesModel(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Turns["reviewer"] = TurnSpec{Model: "echo-reviewer", Steps: []string{"reply"}}
+	cfg.Steps["reply"] = StepSpec{}
+	rt, err := Open(ctx, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := rt.Submit(ctx, SubmitRequest{Turn: "reviewer", Input: "look"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := rt.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Name != "reviewer" || len(turn.Steps) != 1 || turn.Steps[0].Model != "echo-reviewer" {
+		t.Fatalf("turn %+v", turn)
+	}
+}
+
 func TestKafkaStubSelectedByConfig(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Async.Driver = "kafka"

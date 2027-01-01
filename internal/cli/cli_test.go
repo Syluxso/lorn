@@ -20,30 +20,12 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-func TestRunIsAnAliasOfTurn(t *testing.T) {
-	found := false
+func TestRunAndServeAreCommands(t *testing.T) {
+	names := map[string]bool{}
 	for _, c := range root.Commands() {
-		if c.Name() == "turn" {
-			for _, alias := range c.Aliases {
-				if alias == "run" {
-					found = true
-				}
-			}
-		}
-		if c.Name() == "serve" {
-			found = found || true
-		}
+		names[c.Name()] = true
 	}
-	if !found {
-		t.Fatal("turn alias run is missing")
-	}
-	hasServe := false
-	for _, c := range root.Commands() {
-		if c.Name() == "serve" {
-			hasServe = true
-		}
-	}
-	if !hasServe {
-		t.Fatal("serve command is missing")
+	if !names["run"] || !names["serve"] || !names["turn"] {
+		t.Fatalf("commands %v", names)
 	}
 }
