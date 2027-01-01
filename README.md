@@ -12,7 +12,7 @@ A **turn** is what you submit. A **step** is one model call in that turn. A **ru
 4. Memory stores each step. SQLite is the default (`lorn.db`).
 5. The run status becomes `completed` or `failed`.
 
-`maxLoops` is `1` by default. That is one model pass for each named step. A value above `1` lets the last step call registered tools and call the model again. The per-turn value wins. `0` keeps the config value.
+`toolMode` chooses the tool path. `none` is the default. That path is one model pass for each named step. `auto`, `required`, `sequential`, and `parallel` pass tool definitions on the last step and execute tool calls. `maxLoops` caps those model calls. The default is `8`. A per-turn value wins. `0` keeps the config value. `toolMode` `none` ignores `maxLoops`.
 
 `lorn turn`, `lorn serve`, and `lorn mcp` call `Drain` after submit because that command asked for the result. The long-running processor is not part of those commands.
 
@@ -20,7 +20,7 @@ Model for a step, first non-empty wins: submit `--model` / JSON `model`, then th
 
 An unknown model name uses echo. The step still records the name you sent. A driver name that is not registered returns `lorn: unknown model driver "..."`.
 
-`echo` repeats the last user message. `openai` and `grok` POST `{baseUrl}/chat/completions` with `Authorization: Bearer` from `apiKeyEnv`. `grok` default base is `https://api.x.ai/v1`. `claude` POSTs `{baseUrl}/v1/messages` with header `x-api-key` and `anthropic-version: 2023-06-01`. Default base is `https://api.anthropic.com`. System messages are sent as the Claude `system` field. `max_tokens` is `1024`.
+`echo` repeats the last user message. It ignores tool definitions. `openai` and `grok` POST `{baseUrl}/chat/completions` with `Authorization: Bearer` from `apiKeyEnv`. `grok` default base is `https://api.x.ai/v1`. `claude` POSTs `{baseUrl}/v1/messages` with header `x-api-key` and `anthropic-version: 2023-06-01`. Default base is `https://api.anthropic.com`. System messages are sent as the Claude `system` field. `max_tokens` is `1024`. When the completion has tools, `openai` and `grok` send a `tools` array of `{type:function, function:{name, description, parameters}}`. `claude` sends `{name, description, input_schema}`. A provider `tool_calls` or `tool_use` reply becomes `{"tool_calls":[{"name":"...","arguments":{}}]}` before the loop reads it.
 
 HTTP models time out. Empty `timeout` means `60s`. `echo` ignores `timeout`.
 
@@ -45,12 +45,13 @@ memory:
 processor:
   driver: none            # none | poll | a runtime.Register name
   interval: 250ms         # sleep after an empty database claim
-maxLoops: 1               # 1 is one model pass. 2 or more follows tool calls
+maxLoops: 8               # cap for tool modes; mode none ignores this
 turns:
   agent:
     model: echo
     steps: [reply]
     maxLoops: 0           # 0 uses the config value
+    toolMode: none        # none | auto | required | sequential | parallel
 steps:
   reply:
     model: ""             # empty inherits the turn model
@@ -82,7 +83,7 @@ models:
 
 ## Envelopes
 
-An envelope is a named preset. It sets context, system text, allowed tools, output shape, and the starting model. The same `Runtime` loop runs all of them. `--model` still wins for that turn.
+An envelope is a named preset. It sets context, system text, allowed tools, tool mode, output shape, and the starting model. The same `Runtime` loop runs all of them. `--model` still wins for that turn. Submit `toolMode` wins over the turn, then the envelope. An unknown mode returns `lorn: unknown tool mode "..."`.
 
 Built-ins:
 
@@ -126,7 +127,7 @@ A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. 
 
 ## Tools
 
-Tools are optional. Nothing is registered at `Open`. Zero tools still completes the turn.
+Tools are optional. Nothing is registered at `Open`. Zero tools still completes the turn. `toolMode` `none` does not send tools and does not execute tool calls.
 
 ```go
 lorn.RegisterTool(lorn.EchoTool{}) // name echo_args; returns the arguments as JSON
@@ -135,17 +136,35 @@ lorn.RegisterBasicTools()          // registers EchoTool only
 
 `RegisterTool` replaces the same name. `UnregisterTool` removes one. Call these before the turn runs.
 
-The model asks for a tool by returning JSON:
+A tool may add `Parameters() map[string]any`. That value is the JSON Schema. A tool without it sends `{"type":"object","properties":{}}`. `EchoTool` sends `{"type":"object","additionalProperties":true}`.
+
+The loop sends this shape on `Completion.Tools` when the mode is not `none` and at least one tool is visible:
+
+```json
+[{"name":"echo_args","description":"Returns the arguments as JSON.","parameters":{"type":"object","additionalProperties":true}}]
+```
+
+The model asks for a tool with this text. Live drivers also accept native tool-call replies and convert them to this text:
 
 ```json
 {"tool_calls":[{"name":"echo_args","arguments":{"x":1}}]}
 ```
 
-The loop calls that tool only when `maxLoops` is greater than `1`, and only after the last named step. Each result is a step with role `tool`. The step name is the tool name. The content is JSON: `{"result":"..."}` or `{"error":"..."}`. A context-true turn stores that message. The next model call in the same turn sees it.
+| Mode | Behavior |
+| --- | --- |
+| `none` | No tool definitions. No tool execution. One pass per named step. |
+| `auto` | Send the visible tools. Run every returned call, in order. Call the model again with the results. |
+| `required` | Same execution as `auto`. The first reply must contain a tool call. Otherwise the run fails with `lorn: tool mode required got no tool call`. No visible tool fails with `lorn: tool mode required needs a tool`. |
+| `sequential` | Same as `auto`, but only the first tool call in a reply runs. The model can ask for the next call. |
+| `parallel` | Same as `auto`, but the calls in one reply run together. Results stay in request order. |
 
-An empty envelope `tools` list allows every registered tool. A non-empty list is the allow list. A missing tool, a denied tool, or a `Call` error is a tool step. The turn still completes.
+The tool path runs on the last named step. It stops when the model returns no tool calls, or when model calls reach `maxLoops`. `maxLoops` `1` still sends the definitions. It does not run a follow-up call, so it does not execute tools.
 
-`Runtime.Loop` is `DefaultLoop` after `Open`. A nil loop uses `DefaultLoop`. Embed `DefaultLoop` to keep `executeSteps`, or replace `Loop` and call `Finish` when the run ends.
+Each result is a step with role `tool`. The step name is the tool name. The content is JSON: `{"result":"..."}` or `{"error":"..."}`. A context-true turn stores that message. The next model call in the same turn sees it.
+
+An empty envelope `tools` list allows every registered tool. A non-empty list is the allow list. Only those names are sent to the model. A call outside the list, a missing tool, or a `Call` error is a tool step. The turn still completes.
+
+`Runtime.Loop` is `DefaultLoop` after `Open`. A nil loop uses `DefaultLoop`. Embed `DefaultLoop` to keep the default path, or replace `Loop` and call `Finish` when the run ends.
 
 ```go
 type mine struct{ lorn.DefaultLoop }
@@ -169,7 +188,12 @@ turns:
     envelope: chat
     model: echo
     steps: [reply]
+    toolMode: auto
+    maxLoops: 4
 envelopes:
+  chat:
+    toolMode: auto
+    tools: [echo_args]
   judge:
     model: openai
     tools: []
@@ -234,7 +258,7 @@ From this repo. Errors print `error: ...` on stderr and the process exits non-ze
 ```sh
 go run ./cmd/lorn --version
 go run ./cmd/lorn turn --input "hello"
-go run ./cmd/lorn turn --config lorn.yaml --turn agent --model echo-override --input "hello" --max-loops 2 --trace
+go run ./cmd/lorn turn --config lorn.yaml --turn agent --model echo-override --tool-mode auto --max-loops 4 --input "hello" --trace
 go run ./cmd/lorn run --input "hello"    # same command as turn
 go run ./cmd/lorn serve --addr :8080 --config lorn.yaml
 go run ./cmd/lorn mcp --config lorn.yaml
@@ -250,7 +274,8 @@ go run ./cmd/lorn process --config lorn.yaml
 | `--model` | `turn`, `run` | empty | Model override for this turn. |
 | `--envelope` | `turn`, `run` | empty | `chat`, `judge`, `servitor`, or `blind`. |
 | `--context` | `turn`, `run` | empty | `true` or `false`. Empty keeps the envelope default. |
-| `--max-loops` | `turn`, `run` | `0` | Tool follow-up limit for this turn. `0` keeps the config value. |
+| `--max-loops` | `turn`, `run` | `0` | Model-call cap when a tool mode is on. `0` keeps the config value. |
+| `--tool-mode` | `turn`, `run` | empty | `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the turn, then the envelope. |
 | `--trace` | `turn`, `run` | false | Also print the run id. |
 | `--addr` | `serve` | `:8080` | Listen address. |
 
@@ -294,7 +319,7 @@ run 9e859b8a-24ae-44af-8dd7-c71d0937b344
 {"status":"UP"}
 ```
 
-`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`, `maxLoops`. `maxLoops` `0` or omitted keeps the config value.
+`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`, `maxLoops`, `toolMode`. `maxLoops` `0` or omitted keeps the config value. Empty `toolMode` keeps the turn, then the envelope.
 
 Request:
 
@@ -308,7 +333,7 @@ Request:
 {"turn":{"id":"3b2379d8-4ca6-437c-9374-43631fe7a64c","name":"agent","status":"completed","input":"hello","steps":[{"id":"3700f3ce-9466-4649-90ce-4605a33430a0","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}
 ```
 
-Empty identity fields are omitted. A non-empty submit model adds `"model"` on the turn object after `"input"`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant`), `content`, `model`.
+Empty identity fields are omitted. A non-empty submit model adds `"model"` on the turn object after `"input"`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant` or `tool`), `content`, `model`. A tool step uses the tool name as `name`.
 
 `GET /v1/turns/{id}` returns the same `{"turn":...}` object. Unknown id is `404` `{"error":"sql: no rows in result set"}` on the SQLite driver.
 
@@ -355,10 +380,10 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"context":{"type":"boolean"},"envelope":{"type":"string"},"input":{"type":"string"},"maxLoops":{"type":"number"},"model":{"type":"string"},"turn":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"context":{"type":"boolean"},"envelope":{"type":"string"},"input":{"type":"string"},"maxLoops":{"type":"number"},"model":{"type":"string"},"toolMode":{"type":"string"},"turn":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
 ```
 
-`input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call. `maxLoops` `0` or omitted keeps the config value.
+`input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call. `maxLoops` `0` or omitted keeps the config value. `toolMode` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the turn, then the envelope.
 
 Request `tools/call`:
 
@@ -417,7 +442,7 @@ Ids in examples are real outputs. Each call mints new UUIDs.
 ```go
 cfg, _ := lorn.LoadConfig("lorn.yaml") // "" uses defaults
 rt, _ := lorn.Open(ctx, cfg, nil)       // nil LLM uses the config router
-id, _ := rt.Submit(ctx, lorn.SubmitRequest{Turn: "agent", Input: "hello", Model: "", MaxLoops: 2})
+id, _ := rt.Submit(ctx, lorn.SubmitRequest{Turn: "agent", Input: "hello", Model: "", ToolMode: "auto", MaxLoops: 4})
 _ = rt.Drain(ctx)
 turn, _ := rt.Get(ctx, id)   // public turn and steps
 tr, _ := rt.Trace(ctx, id)   // internal run

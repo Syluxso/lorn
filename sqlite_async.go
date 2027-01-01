@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS runs (
     envelope TEXT NOT NULL DEFAULT '',
     context TEXT NOT NULL DEFAULT '',
     max_loops INTEGER NOT NULL DEFAULT 0,
+    tool_mode TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`)
 	if err != nil {
@@ -70,6 +71,7 @@ func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 		{"envelope", "TEXT NOT NULL DEFAULT ''"},
 		{"context", "TEXT NOT NULL DEFAULT ''"},
 		{"max_loops", "INTEGER NOT NULL DEFAULT 0"},
+		{"tool_mode", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var found string
 		err := s.db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('runs') WHERE name = ?`, col.name).Scan(&found)
@@ -89,9 +91,9 @@ func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 // Enqueue inserts a queued run.
 func (s *SQLiteAsync) Enqueue(ctx context.Context, rec RunRecord) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO runs (id, turn, status, input, model, organization_id, tenant_id, user_id, envelope, context, max_loops)
-VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Turn, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Envelope, contextString(rec.Context), rec.MaxLoops)
+INSERT INTO runs (id, turn, status, input, model, organization_id, tenant_id, user_id, envelope, context, max_loops, tool_mode)
+VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Turn, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Envelope, contextString(rec.Context), rec.MaxLoops, rec.ToolMode)
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite enqueue: %w", err)
 	}
@@ -148,8 +150,8 @@ func getRun(ctx context.Context, q rowQuery, id string) (RunRecord, error) {
 	var org, tenant, user sql.NullString
 	var context string
 	err := q.QueryRowContext(ctx, `
-SELECT id, turn, status, input, model, organization_id, tenant_id, user_id, error, envelope, context, max_loops
-FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Turn, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error, &rec.Envelope, &context, &rec.MaxLoops)
+SELECT id, turn, status, input, model, organization_id, tenant_id, user_id, error, envelope, context, max_loops, tool_mode
+FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Turn, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error, &rec.Envelope, &context, &rec.MaxLoops, &rec.ToolMode)
 	if err != nil {
 		return RunRecord{}, err
 	}

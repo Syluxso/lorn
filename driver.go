@@ -23,6 +23,7 @@ type RunRecord struct {
 	Envelope       string
 	Context        *bool
 	MaxLoops       int
+	ToolMode       string
 }
 
 // StepRecord is one stored model call inside a turn.
@@ -93,6 +94,7 @@ type Message struct {
 type Completion struct {
 	Model    string
 	Messages []Message
+	Tools    []ToolDef
 }
 
 // CompletionResult is the model reply.

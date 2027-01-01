@@ -7,10 +7,11 @@ memory:
 processor:
   driver: none
   interval: 250ms
-maxLoops: 1
+maxLoops: 8
 turns:
   agent:
     model: echo
+    toolMode: none
     steps:
       - reply
 steps:

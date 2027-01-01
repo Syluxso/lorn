@@ -14,11 +14,12 @@ const (
 
 // Envelope is a named preset for one turn. It fills defaults. It does not add a second loop.
 type Envelope struct {
-	Context *bool    `yaml:"context" json:"context,omitempty"`
-	System  string   `yaml:"system" json:"system,omitempty"`
-	Tools   []string `yaml:"tools" json:"tools,omitempty"`
-	Output  string   `yaml:"output" json:"output,omitempty"`
-	Model   string   `yaml:"model" json:"model,omitempty"`
+	Context  *bool    `yaml:"context" json:"context,omitempty"`
+	System   string   `yaml:"system" json:"system,omitempty"`
+	Tools    []string `yaml:"tools" json:"tools,omitempty"`
+	Output   string   `yaml:"output" json:"output,omitempty"`
+	Model    string   `yaml:"model" json:"model,omitempty"`
+	ToolMode string   `yaml:"toolMode" json:"toolMode,omitempty"`
 }
 
 // BuiltinEnvelopes returns Chat, Judge, Servitor, and Blind.
@@ -65,6 +66,9 @@ func mergeEnvelope(base, over Envelope) Envelope {
 	}
 	if over.Tools != nil {
 		base.Tools = over.Tools
+	}
+	if over.ToolMode != "" {
+		base.ToolMode = over.ToolMode
 	}
 	if over.Output != "" {
 		base.Output = over.Output

@@ -3,6 +3,7 @@ package lorn
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -25,13 +26,22 @@ func (s *scriptLLM) Complete(_ context.Context, req Completion) (CompletionResul
 type countTool struct {
 	name string
 	n    int
+	mu   sync.Mutex
 }
 
 func (c *countTool) Name() string        { return c.name }
 func (c *countTool) Description() string { return "counts calls" }
 func (c *countTool) Call(context.Context, map[string]any) (string, error) {
+	c.mu.Lock()
 	c.n++
+	c.mu.Unlock()
 	return "2", nil
+}
+
+func (c *countTool) calls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
 }
 
 func registerCountTool(t *testing.T, name string) *countTool {
@@ -50,15 +60,15 @@ func TestToolLoopCallsRegisteredTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", MaxLoops: 2})
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "auto", MaxLoops: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if tool.n != 1 {
-		t.Fatalf("calls = %d", tool.n)
+	if tool.calls() != 1 {
+		t.Fatalf("calls = %d", tool.calls())
 	}
 	turn, err := rt.Get(ctx, id)
 	if err != nil {
@@ -75,6 +85,9 @@ func TestToolLoopCallsRegisteredTool(t *testing.T) {
 	}
 	if len(llm.calls) != 2 {
 		t.Fatalf("model calls = %d", len(llm.calls))
+	}
+	if len(llm.calls[0].Tools) != 1 || llm.calls[0].Tools[0].Name != "add" || llm.calls[0].Tools[0].Parameters["type"] != "object" {
+		t.Fatalf("tools = %+v", llm.calls[0].Tools)
 	}
 	sawTool := false
 	for _, msg := range llm.calls[1].Messages {
@@ -120,25 +133,25 @@ func TestMaxLoopsOneSkipsTools(t *testing.T) {
 	if err := rt.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if tool.n != 0 {
-		t.Fatalf("calls = %d", tool.n)
+	if tool.calls() != 0 {
+		t.Fatalf("calls = %d", tool.calls())
 	}
 	turn, err := rt.Get(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(turn.Steps) != 1 || len(llm.calls) != 1 {
-		t.Fatalf("steps %d calls %d", len(turn.Steps), len(llm.calls))
+	if len(turn.Steps) != 1 || len(llm.calls) != 1 || len(llm.calls[0].Tools) != 0 {
+		t.Fatalf("steps %d calls %+v", len(turn.Steps), llm.calls)
 	}
 }
 
 func TestEnvelopeToolAllowList(t *testing.T) {
 	ctx := context.Background()
 	tool := registerCountTool(t, "add-deny")
-	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"add-deny","arguments":{}}]}`, "done"}}
+	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"nope","arguments":{}}]}`, "done"}}
 	cfg := oneStepConfig(t)
 	cfg.MaxLoops = 2
-	cfg.Envelopes["chat"] = Envelope{Context: boolPtr(false), Output: "text", Tools: []string{"other"}}
+	cfg.Envelopes["chat"] = Envelope{Context: boolPtr(false), Output: "text", Tools: []string{"add-deny"}, ToolMode: "auto"}
 	rt, err := Open(ctx, cfg, llm)
 	if err != nil {
 		t.Fatal(err)
@@ -150,8 +163,11 @@ func TestEnvelopeToolAllowList(t *testing.T) {
 	if err := rt.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if tool.n != 0 {
-		t.Fatalf("calls = %d", tool.n)
+	if tool.calls() != 0 {
+		t.Fatalf("calls = %d", tool.calls())
+	}
+	if len(llm.calls) < 1 || len(llm.calls[0].Tools) != 1 || llm.calls[0].Tools[0].Name != "add-deny" {
+		t.Fatalf("offered %+v", llm.calls)
 	}
 	turn, err := rt.Get(ctx, id)
 	if err != nil {
@@ -193,4 +209,173 @@ type stopLoop struct{}
 
 func (stopLoop) Run(ctx context.Context, rt *Runtime, rec RunRecord) error {
 	return rt.Finish(ctx, rec.ID, "completed", "")
+}
+
+func TestSubmitToolModeWins(t *testing.T) {
+	ctx := context.Background()
+	tool := registerCountTool(t, "add-mode")
+	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"add-mode","arguments":{}}]}`, "done"}}
+	cfg := oneStepConfig(t)
+	cfg.Turns["agent"] = TurnSpec{Model: "echo", Steps: []string{"reply"}, ToolMode: "none"}
+	cfg.Envelopes["chat"] = Envelope{Context: boolPtr(false), Output: "text", ToolMode: "auto"}
+	rt, err := Open(ctx, cfg, llm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Envelope: "chat", ToolMode: "auto", MaxLoops: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tool.calls() != 1 {
+		t.Fatalf("submit auto calls = %d", tool.calls())
+	}
+}
+
+func TestTurnToolModeBeatsEnvelope(t *testing.T) {
+	ctx := context.Background()
+	tool := registerCountTool(t, "add-turn")
+	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"add-turn","arguments":{}}]}`}}
+	cfg := oneStepConfig(t)
+	cfg.Turns["agent"] = TurnSpec{Model: "echo", Steps: []string{"reply"}, ToolMode: "none"}
+	cfg.Envelopes["chat"] = Envelope{Context: boolPtr(false), Output: "text", ToolMode: "auto"}
+	rt, err := Open(ctx, cfg, llm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Envelope: "chat"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tool.calls() != 0 || len(llm.calls[0].Tools) != 0 {
+		t.Fatalf("calls %d tools %+v", tool.calls(), llm.calls[0].Tools)
+	}
+}
+
+func TestUnknownToolMode(t *testing.T) {
+	ctx := context.Background()
+	rt, err := Open(ctx, oneStepConfig(t), &scriptLLM{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "sideways"})
+	if err == nil || !strings.Contains(err.Error(), `unknown tool mode "sideways"`) {
+		t.Fatal(err)
+	}
+}
+
+func TestRequiredToolMode(t *testing.T) {
+	ctx := context.Background()
+	tool := registerCountTool(t, "add-req")
+	llm := &scriptLLM{texts: []string{"plain"}}
+	rt, err := Open(ctx, oneStepConfig(t), llm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "required"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rt.Drain(ctx)
+	if err == nil || !strings.Contains(err.Error(), "got no tool call") {
+		t.Fatal(err)
+	}
+	if tool.calls() != 0 {
+		t.Fatalf("calls = %d", tool.calls())
+	}
+	turn, err := rt.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Status != "failed" || len(turn.Steps) != 1 {
+		t.Fatalf("turn %+v", turn)
+	}
+
+	bare := &scriptLLM{texts: []string{"plain"}}
+	rt.llm = bare
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "required"}); err != nil {
+		t.Fatal(err)
+	}
+	UnregisterTool("add-req")
+	err = rt.Drain(ctx)
+	if err == nil || !strings.Contains(err.Error(), "needs a tool") {
+		t.Fatal(err)
+	}
+	if len(bare.calls) != 0 {
+		t.Fatalf("model calls = %d", len(bare.calls))
+	}
+}
+
+func TestSequentialAndParallelModes(t *testing.T) {
+	ctx := context.Background()
+	payload := `{"tool_calls":[{"name":"add-many","arguments":{"n":1}},{"name":"add-many","arguments":{"n":2}}]}`
+	seqTool := registerCountTool(t, "add-many")
+	seqLLM := &scriptLLM{texts: []string{payload, "done"}}
+	rt, err := Open(ctx, oneStepConfig(t), seqLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "sequential", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if seqTool.calls() != 1 {
+		t.Fatalf("sequential calls = %d", seqTool.calls())
+	}
+	toolMsgs := 0
+	for _, msg := range seqLLM.calls[1].Messages {
+		if msg.Role == "tool" {
+			toolMsgs++
+		}
+	}
+	if toolMsgs != 1 {
+		t.Fatalf("sequential tool messages = %d", toolMsgs)
+	}
+
+	UnregisterTool("add-many")
+	parTool := registerCountTool(t, "add-many")
+	parLLM := &scriptLLM{texts: []string{payload, "done"}}
+	rt.llm = parLLM
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "parallel", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if parTool.calls() != 2 {
+		t.Fatalf("parallel calls = %d", parTool.calls())
+	}
+	toolMsgs = 0
+	for _, msg := range parLLM.calls[1].Messages {
+		if msg.Role == "tool" {
+			toolMsgs++
+		}
+	}
+	if toolMsgs != 2 {
+		t.Fatalf("parallel tool messages = %d", toolMsgs)
+	}
+}
+
+func TestMaxLoopsCapsToolFollowUp(t *testing.T) {
+	ctx := context.Background()
+	tool := registerCountTool(t, "add-cap")
+	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"add-cap","arguments":{}}]}`}}
+	rt, err := Open(ctx, oneStepConfig(t), llm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "auto", MaxLoops: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tool.calls() != 0 || len(llm.calls) != 1 || len(llm.calls[0].Tools) != 1 {
+		t.Fatalf("calls %d model %+v", tool.calls(), llm.calls)
+	}
 }

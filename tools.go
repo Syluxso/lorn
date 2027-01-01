@@ -3,9 +3,18 @@ package lorn
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"sync"
 )
+
+// ToolDef is one tool description sent to a model.
+// The shape is name, description, and a JSON Schema parameters object.
+type ToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
 
 // Tool is one callable the model may request.
 // Implementations are registered by name. The loop looks them up; it does not hard-code them.
@@ -45,12 +54,49 @@ func lookupTool(name string) (Tool, bool) {
 	return t, ok
 }
 
+// visibleTools lists registered tools the envelope allows.
+// An empty allow list means every registered tool. Names are sorted.
+func visibleTools(allow []string) []ToolDef {
+	toolMu.Lock()
+	defer toolMu.Unlock()
+	names := make([]string, 0, len(tools))
+	for name := range tools {
+		if len(allow) > 0 && !contains(allow, name) {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]ToolDef, 0, len(names))
+	for _, name := range names {
+		t := tools[name]
+		params := toolParameters(t)
+		out = append(out, ToolDef{Name: t.Name(), Description: t.Description(), Parameters: params})
+	}
+	return out
+}
+
+func toolParameters(t Tool) map[string]any {
+	type hasParams interface {
+		Parameters() map[string]any
+	}
+	if p, ok := t.(hasParams); ok {
+		if params := p.Parameters(); params != nil {
+			return params
+		}
+	}
+	return map[string]any{"type": "object", "properties": map[string]any{}}
+}
+
 // EchoTool is a minimal built-in. It returns its arguments as JSON.
 // Register it only if you want a starter tool; zero tools still works.
 type EchoTool struct{}
 
 func (EchoTool) Name() string        { return "echo_args" }
 func (EchoTool) Description() string { return "Returns the arguments as JSON." }
+func (EchoTool) Parameters() map[string]any {
+	return map[string]any{"type": "object", "additionalProperties": true}
+}
 
 func (EchoTool) Call(_ context.Context, args map[string]any) (string, error) {
 	if args == nil {

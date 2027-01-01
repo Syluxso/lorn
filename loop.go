@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // Loop runs the model calls (and optional tool calls) for one turn.
@@ -14,9 +15,9 @@ type Loop interface {
 }
 
 // DefaultLoop is the built-in loop.
-// It respects maxLoops (config or per-turn override) and will call registered tools
-// when the model returns tool_calls and the envelope allows them.
-// Zero tools or maxLoops <= 1 keeps the original fixed-step behavior.
+// Tool mode none, or an empty tool list, is one model pass per named step.
+// auto, required, sequential, and parallel pass tool definitions and run tool calls.
+// maxLoops caps the model calls in that tool path. The per-turn value wins.
 type DefaultLoop struct{}
 
 // Run executes the turn.
@@ -24,8 +25,24 @@ func (DefaultLoop) Run(ctx context.Context, rt *Runtime, rec RunRecord) error {
 	return rt.executeSteps(ctx, rec)
 }
 
+// resolveToolMode picks one mode. The submit value wins, then the turn, then the envelope.
+// An empty value is none.
+func resolveToolMode(req, turn, env string) (string, error) {
+	raw := firstNonEmpty(req, turn, env)
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "", "none", "auto", "required", "sequential", "parallel":
+		if mode == "" {
+			return "none", nil
+		}
+		return mode, nil
+	default:
+		return "", fmt.Errorf("lorn: unknown tool mode %q", raw)
+	}
+}
+
 // maxLoopsFor returns the effective limit for this turn.
-// Per-turn override wins; otherwise config; otherwise 1 (single pass).
+// Per-turn override wins; otherwise config; otherwise 8.
 func maxLoopsFor(cfg *Config, rec RunRecord) int {
 	if rec.MaxLoops > 0 {
 		return rec.MaxLoops
@@ -33,7 +50,7 @@ func maxLoopsFor(cfg *Config, rec RunRecord) int {
 	if cfg != nil && cfg.MaxLoops > 0 {
 		return cfg.MaxLoops
 	}
-	return 1
+	return 8
 }
 
 // ToolCall is one request from the model.
@@ -57,30 +74,54 @@ func parseToolCalls(text string) []ToolCall {
 	return probe.ToolCalls
 }
 
-// callTools runs each allowed, registered tool and returns one result per call.
-func callTools(ctx context.Context, calls []ToolCall, allow []string) []ToolCall {
-	var out []ToolCall
-	for _, c := range calls {
-		res := ToolCall{Name: c.Name}
-		switch {
-		case len(allow) > 0 && !contains(allow, c.Name):
-			res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not allowed", c.Name)}
-		default:
-			t, ok := lookupTool(c.Name)
-			if !ok {
-				res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not registered", c.Name)}
-				break
-			}
-			text, err := t.Call(ctx, c.Arguments)
-			if err != nil {
-				res.Arguments = map[string]any{"error": err.Error()}
-				break
-			}
-			res.Arguments = map[string]any{"result": text}
+// callTools runs allowed, registered tools and returns one result per executed call.
+// sequential runs only the first call. parallel runs the rest of the calls together.
+func callTools(ctx context.Context, calls []ToolCall, allow []string, mode string) []ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	if mode == "sequential" {
+		calls = calls[:1]
+	}
+	if mode == "parallel" && len(calls) > 1 {
+		out := make([]ToolCall, len(calls))
+		var wg sync.WaitGroup
+		for i, c := range calls {
+			wg.Add(1)
+			go func(i int, c ToolCall) {
+				defer wg.Done()
+				out[i] = runOneTool(ctx, c, allow)
+			}(i, c)
 		}
-		out = append(out, res)
+		wg.Wait()
+		return out
+	}
+	out := make([]ToolCall, 0, len(calls))
+	for _, c := range calls {
+		out = append(out, runOneTool(ctx, c, allow))
 	}
 	return out
+}
+
+func runOneTool(ctx context.Context, c ToolCall, allow []string) ToolCall {
+	res := ToolCall{Name: c.Name}
+	switch {
+	case len(allow) > 0 && !contains(allow, c.Name):
+		res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not allowed", c.Name)}
+	default:
+		t, ok := lookupTool(c.Name)
+		if !ok {
+			res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not registered", c.Name)}
+			break
+		}
+		text, err := t.Call(ctx, c.Arguments)
+		if err != nil {
+			res.Arguments = map[string]any{"error": err.Error()}
+			break
+		}
+		res.Arguments = map[string]any{"result": text}
+	}
+	return res
 }
 
 func toolResultText(c ToolCall) string {

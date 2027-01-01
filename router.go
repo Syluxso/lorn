@@ -96,7 +96,11 @@ func (c chatLLM) Complete(ctx context.Context, req Completion) (CompletionResult
 	if model == "" {
 		model = req.Model
 	}
-	raw, err := json.Marshal(map[string]any{"model": model, "messages": messages})
+	payload := map[string]any{"model": model, "messages": messages}
+	if tools := openAITools(req.Tools); len(tools) > 0 {
+		payload["tools"] = tools
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return CompletionResult{}, err
 	}
@@ -107,7 +111,13 @@ func (c chatLLM) Complete(ctx context.Context, req Completion) (CompletionResult
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content   string `json:"content"`
+				ToolCalls []struct {
+					Function struct {
+						Name      string          `json:"name"`
+						Arguments json.RawMessage `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -117,7 +127,15 @@ func (c chatLLM) Complete(ctx context.Context, req Completion) (CompletionResult
 	if len(parsed.Choices) == 0 {
 		return CompletionResult{}, fmt.Errorf("lorn: model %s returned no choices", req.Model)
 	}
-	return CompletionResult{Text: parsed.Choices[0].Message.Content, Model: req.Model}, nil
+	msg := parsed.Choices[0].Message
+	if len(msg.ToolCalls) > 0 {
+		calls := make([]ToolCall, 0, len(msg.ToolCalls))
+		for _, call := range msg.ToolCalls {
+			calls = append(calls, ToolCall{Name: call.Function.Name, Arguments: decodeArgs(call.Function.Arguments)})
+		}
+		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model}, nil
+	}
+	return CompletionResult{Text: msg.Content, Model: req.Model}, nil
 }
 
 type claudeLLM struct {
@@ -149,6 +167,9 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 	if len(system) > 0 {
 		payload["system"] = strings.Join(system, "\n")
 	}
+	if tools := claudeTools(req.Tools); len(tools) > 0 {
+		payload["tools"] = tools
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return CompletionResult{}, err
@@ -159,7 +180,10 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 	}
 	var parsed struct {
 		Content []struct {
-			Text string `json:"text"`
+			Type  string          `json:"type"`
+			Text  string          `json:"text"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -168,7 +192,88 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 	if len(parsed.Content) == 0 {
 		return CompletionResult{}, fmt.Errorf("lorn: model %s returned no content", req.Model)
 	}
+	var calls []ToolCall
+	for _, block := range parsed.Content {
+		if block.Type == "tool_use" {
+			calls = append(calls, ToolCall{Name: block.Name, Arguments: decodeArgs(block.Input)})
+		}
+	}
+	if len(calls) > 0 {
+		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model}, nil
+	}
 	return CompletionResult{Text: parsed.Content[0].Text, Model: req.Model}, nil
+}
+
+func openAITools(defs []ToolDef) []map[string]any {
+	if len(defs) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(defs))
+	for _, d := range defs {
+		out = append(out, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        d.Name,
+				"description": d.Description,
+				"parameters":  paramsOrEmpty(d.Parameters),
+			},
+		})
+	}
+	return out
+}
+
+func claudeTools(defs []ToolDef) []map[string]any {
+	if len(defs) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(defs))
+	for _, d := range defs {
+		out = append(out, map[string]any{
+			"name":         d.Name,
+			"description":  d.Description,
+			"input_schema": paramsOrEmpty(d.Parameters),
+		})
+	}
+	return out
+}
+
+func paramsOrEmpty(params map[string]any) map[string]any {
+	if params == nil {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	return params
+}
+
+func canonicalToolCalls(calls []ToolCall) string {
+	raw, err := json.Marshal(struct {
+		ToolCalls []ToolCall `json:"tool_calls"`
+	}{ToolCalls: calls})
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeArgs(raw json.RawMessage) map[string]any {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return map[string]any{}
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return map[string]any{}
+		}
+		return decodeArgs([]byte(s))
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return map[string]any{}
+	}
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
 }
 
 func doModel(ctx context.Context, spec ModelSpec, path string, raw []byte, auth string) ([]byte, error) {

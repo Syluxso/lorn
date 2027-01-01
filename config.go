@@ -23,6 +23,7 @@ type TurnSpec struct {
 	Envelope string   `yaml:"envelope"`
 	Context  *bool    `yaml:"context"`
 	MaxLoops int      `yaml:"maxLoops"`
+	ToolMode string   `yaml:"toolMode"`
 }
 
 // StepSpec is one named step. Model overrides the turn model when it is set.
@@ -61,13 +62,13 @@ type Config struct {
 
 // DefaultConfig is the zero-setup local path. Both drivers are SQLite.
 // The model name "echo" uses the built-in echo client.
-// MaxLoops 1 keeps the original single-pass behavior.
+// MaxLoops caps model calls when a tool mode is on. Mode none ignores it.
 func DefaultConfig() Config {
 	return Config{
 		Async:     DriverConfig{Driver: "sqlite", DSN: "lorn-async.db"},
 		Memory:    DriverConfig{Driver: "sqlite", DSN: "lorn.db"},
 		Processor: ProcessorConfig{Driver: "none", Interval: "250ms"},
-		MaxLoops:  1,
+		MaxLoops:  8,
 		Turns: map[string]TurnSpec{
 			"agent": {Model: "echo", Steps: []string{"reply"}},
 		},
@@ -107,7 +108,7 @@ func LoadConfig(path string) (Config, error) {
 		cfg.Models = DefaultConfig().Models
 	}
 	if cfg.MaxLoops == 0 {
-		cfg.MaxLoops = 1
+		cfg.MaxLoops = 8
 	}
 	cfg.Envelopes = mergeEnvelopes(BuiltinEnvelopes(), cfg.Envelopes)
 	return cfg, nil

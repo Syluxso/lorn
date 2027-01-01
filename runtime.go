@@ -89,6 +89,7 @@ type SubmitRequest struct {
 	Envelope string
 	Context  *bool
 	MaxLoops int
+	ToolMode string
 	Identity Identity
 }
 
@@ -107,6 +108,14 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	if err != nil {
 		return "", err
 	}
+	env, err := rt.liveEnvelope(envelope)
+	if err != nil {
+		return "", err
+	}
+	toolMode, err := resolveToolMode(req.ToolMode, spec.ToolMode, env.ToolMode)
+	if err != nil {
+		return "", err
+	}
 	maxLoops := req.MaxLoops
 	if maxLoops == 0 {
 		maxLoops = spec.MaxLoops
@@ -119,6 +128,7 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 		Envelope:       envelope,
 		Context:        boolPtr(withContext),
 		MaxLoops:       maxLoops,
+		ToolMode:       toolMode,
 		OrganizationID: req.Identity.OrganizationID,
 		TenantID:       req.Identity.TenantID,
 		UserID:         req.Identity.UserID,
@@ -264,7 +274,14 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 			callMessages = append(append([]Message{}, messages...), Message{Role: "system", Content: step.System})
 		}
 		model := firstNonEmpty(rec.Model, step.Model, spec.Model, env.Model, "echo")
-		out, err := rt.llm.Complete(ctx, Completion{Model: model, Messages: callMessages})
+		var defs []ToolDef
+		if i == len(names)-1 && rec.ToolMode != "" && rec.ToolMode != "none" {
+			defs = visibleTools(env.Tools)
+			if len(defs) == 0 && rec.ToolMode == "required" {
+				return fmt.Errorf("lorn: tool mode required needs a tool")
+			}
+		}
+		out, err := rt.llm.Complete(ctx, Completion{Model: model, Messages: callMessages, Tools: defs})
 		if err != nil {
 			return err
 		}
@@ -288,12 +305,14 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 			return err
 		}
 		seq++
-		// Optional tool loop only when maxLoops > 1 and tools are allowed/registered.
-		if maxLoops > 1 && i == len(names)-1 {
+		if len(defs) > 0 {
 			calls := parseToolCalls(text)
 			loops := 1
+			if rec.ToolMode == "required" && len(calls) == 0 {
+				return fmt.Errorf("lorn: tool mode required got no tool call")
+			}
 			for len(calls) > 0 && loops < maxLoops {
-				for _, res := range callTools(ctx, calls, env.Tools) {
+				for _, res := range callTools(ctx, calls, env.Tools, rec.ToolMode) {
 					content := toolResultText(res)
 					msg := Message{Role: "tool", Content: content}
 					messages = append(messages, msg)
@@ -313,7 +332,7 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 					}
 					seq++
 				}
-				out, err = rt.llm.Complete(ctx, Completion{Model: model, Messages: messages})
+				out, err = rt.llm.Complete(ctx, Completion{Model: model, Messages: messages, Tools: defs})
 				if err != nil {
 					return err
 				}

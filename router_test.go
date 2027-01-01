@@ -150,3 +150,52 @@ func TestModelTimeout(t *testing.T) {
 		t.Fatalf("bad timeout err=%v", err)
 	}
 }
+
+func TestDriverToolDefinitions(t *testing.T) {
+	ctx := context.Background()
+	var openaiBody, claudeBody string
+	openaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		openaiBody = buf.String()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"tool_calls":[{"function":{"name":"add","arguments":"{\"a\":1}"}}]}}]}`))
+	}))
+	defer openaiSrv.Close()
+	claudeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		claudeBody = buf.String()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"content":[{"type":"tool_use","name":"add","input":{"a":1}}]}`))
+	}))
+	defer claudeSrv.Close()
+
+	defs := []ToolDef{{Name: "add", Description: "n", Parameters: map[string]any{"type": "object"}}}
+	cfg := DefaultConfig()
+	cfg.Models["openai"] = ModelSpec{Driver: "openai", BaseURL: openaiSrv.URL, Model: "gpt-4o-mini"}
+	cfg.Models["claude"] = ModelSpec{Driver: "claude", BaseURL: claudeSrv.URL, Model: "claude-sonnet-4-5"}
+	r := Router{cfg: &cfg, client: http.DefaultClient}
+	messages := []Message{{Role: "user", Content: "hello"}}
+
+	out, err := r.Complete(ctx, Completion{Model: "openai", Messages: messages, Tools: defs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != `{"tool_calls":[{"name":"add","arguments":{"a":1}}]}` {
+		t.Fatalf("openai text %s", out.Text)
+	}
+	if !strings.Contains(openaiBody, `"tools":[{"function":{"description":"n","name":"add","parameters":{"type":"object"}},"type":"function"}]`) {
+		t.Fatalf("openai body %s", openaiBody)
+	}
+	out, err = r.Complete(ctx, Completion{Model: "claude", Messages: messages, Tools: defs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != `{"tool_calls":[{"name":"add","arguments":{"a":1}}]}` {
+		t.Fatalf("claude text %s", out.Text)
+	}
+	if !strings.Contains(claudeBody, `"tools":[{"description":"n","input_schema":{"type":"object"},"name":"add"}]`) {
+		t.Fatalf("claude body %s", claudeBody)
+	}
+}
