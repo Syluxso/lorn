@@ -44,6 +44,18 @@ CREATE TABLE IF NOT EXISTS runs (
     error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`)
+	if err != nil {
+		return err
+	}
+	var old string
+	err = s.db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('runs') WHERE name = 'kind'`).Scan(&old)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE runs RENAME COLUMN kind TO turn`)
 	return err
 }
 
