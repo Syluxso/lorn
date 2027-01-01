@@ -17,8 +17,8 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
-	case "run":
-		run(os.Args[2:])
+	case "turn":
+		turn(os.Args[2:])
 	case "serve":
 		serve(os.Args[2:])
 	default:
@@ -30,7 +30,7 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `lorn is the headless Go agent runtime.
 
-  lorn run -input "hello"
+  lorn turn -input "hello"
   lorn serve -addr :8080
 
 `)
@@ -48,30 +48,38 @@ func open(configPath string) *lorn.Runtime {
 	return rt
 }
 
-func run(args []string) {
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
+func turn(args []string) {
+	fs := flag.NewFlagSet("turn", flag.ExitOnError)
 	configPath := fs.String("config", "", "path to lorn.yaml")
 	input := fs.String("input", "", "user input")
-	kind := fs.String("run", "agent", "run name from config")
-	model := fs.String("model", "", "optional model override for this run")
+	name := fs.String("turn", "agent", "turn name from config")
+	model := fs.String("model", "", "optional model override for this turn")
+	trace := fs.Bool("trace", false, "print the internal run id")
 	_ = fs.Parse(args)
 
 	rt := open(*configPath)
 	ctx := context.Background()
-	id, err := rt.Submit(ctx, lorn.SubmitRequest{Kind: *kind, Input: *input, Model: *model})
+	id, err := rt.Submit(ctx, lorn.SubmitRequest{Turn: *name, Input: *input, Model: *model})
 	if err != nil {
 		log.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
 		log.Fatal(err)
 	}
-	rec, turns, err := rt.Get(ctx, id)
+	got, err := rt.Get(ctx, id)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%s %s\n", rec.ID, rec.Status)
-	for _, turn := range turns {
-		fmt.Printf("%d %s %s\n", turn.Seq, turn.Model, turn.Content)
+	fmt.Printf("%s %s\n", got.ID, got.Status)
+	for _, step := range got.Steps {
+		fmt.Printf("%d %s %s\n", step.Seq, step.Model, step.Content)
+	}
+	if *trace {
+		tr, err := rt.Trace(ctx, id)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("run %s\n", tr.RunID)
 	}
 }
 

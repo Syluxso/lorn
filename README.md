@@ -2,27 +2,33 @@
 
 Lorn is a headless Go agent runtime. It runs async agent loops. It does not ship a harness, a chat product, or a Byzantine install.
 
-The loop follows the run and turn split in `byz-agent` and `byz-chat`. Lorn does not import those modules. Byzantine can import Lorn later.
+The loop follows the execution shape in `byz-agent` and `byz-chat`. Lorn does not import those modules. Byzantine can import Lorn later.
 
 ```go
 import "github.com/Syluxso/lorn"
 ```
 
-## What a run does
+## Words
 
-1. Config names the run and the turns inside it.
-2. The async driver queues the run. SQLite is the default. Kafka is a stub you can select.
-3. The loop claims the run and calls the model once per turn.
-4. Each turn can name a different model. Change the live config to route the next run without a restart.
-5. The memory driver stores the turns. SQLite is the default. Postgres is available when you set its DSN.
+- A **turn** is the unit you submit.
+- A **step** is one model call inside that turn.
+- A **run** is the internal execution record. You see it only when you ask for the trace.
+
+## What a turn does
+
+1. Config names the turn and the steps inside it.
+2. The async driver queues an internal run for that turn. SQLite is the default. Kafka is a stub you can select.
+3. The loop claims the run and calls the model once per step.
+4. Each step can name a different model. Change the live config to route the next turn without a restart.
+5. The memory driver stores the steps. SQLite is the default. Postgres is available when you set its DSN.
 6. Auth is off unless you set `Runtime.Auth`. Empty identity fields stay null.
 
-The API, the MCP tool `lorn_run`, and the `lorn` CLI call the same `Runtime`.
+The API, the MCP tool `lorn_turn`, and the `lorn` CLI call the same `Runtime`.
 
-## Local run
+## Local turn
 
 ```sh
-go run ./cmd/lorn run -input "hello"
+go run ./cmd/lorn turn -input "hello"
 go run ./cmd/lorn serve -addr :8080
 ```
 
@@ -35,12 +41,12 @@ async:
 memory:
   driver: sqlite
   dsn: lorn.db
-runs:
+turns:
   agent:
     model: echo
-    turns:
+    steps:
       - reply
-turns:
+steps:
   reply: {}
 ```
 
@@ -48,7 +54,8 @@ turns:
 
 ## Surfaces
 
-- `POST /v1/runs` with `{"run":"agent","input":"hello","model":""}`
-- `GET /v1/runs/{id}`
+- `POST /v1/turns` with `{"turn":"agent","input":"hello","model":""}`
+- `GET /v1/turns/{id}`
+- `GET /v1/turns/{id}/trace` for the internal run
 - `POST /mcp` with MCP methods `initialize`, `tools/list`, and `tools/call`
-- `lorn run` and `lorn serve`
+- `lorn turn` and `lorn serve`

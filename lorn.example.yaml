@@ -4,11 +4,11 @@ async:
 memory:
   driver: sqlite
   dsn: lorn.db
-runs:
+turns:
   agent:
     model: echo
-    turns:
+    steps:
       - reply
-turns:
+steps:
   reply:
     model: ""

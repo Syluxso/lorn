@@ -34,7 +34,7 @@ func (s *SQLiteAsync) migrate(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
+    turn TEXT NOT NULL,
     status TEXT NOT NULL,
     input TEXT NOT NULL,
     model TEXT NOT NULL DEFAULT '',
@@ -50,9 +50,9 @@ CREATE TABLE IF NOT EXISTS runs (
 // Enqueue inserts a queued run.
 func (s *SQLiteAsync) Enqueue(ctx context.Context, rec RunRecord) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO runs (id, kind, status, input, model, organization_id, tenant_id, user_id)
+INSERT INTO runs (id, turn, status, input, model, organization_id, tenant_id, user_id)
 VALUES (?, ?, 'queued', ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Kind, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID))
+		rec.ID, rec.Turn, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID))
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite enqueue: %w", err)
 	}
@@ -108,8 +108,8 @@ func getRun(ctx context.Context, q rowQuery, id string) (RunRecord, error) {
 	var rec RunRecord
 	var org, tenant, user sql.NullString
 	err := q.QueryRowContext(ctx, `
-SELECT id, kind, status, input, model, organization_id, tenant_id, user_id, error
-FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Kind, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error)
+SELECT id, turn, status, input, model, organization_id, tenant_id, user_id, error
+FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Turn, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error)
 	if err != nil {
 		return RunRecord{}, err
 	}

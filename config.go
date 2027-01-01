@@ -14,14 +14,14 @@ type DriverConfig struct {
 	Brokers string `yaml:"brokers"`
 }
 
-// RunSpec is one named run. Turns lists turn names in order.
-type RunSpec struct {
+// TurnSpec is one named turn. Steps lists step names in order.
+type TurnSpec struct {
 	Model string   `yaml:"model"`
-	Turns []string `yaml:"turns"`
+	Steps []string `yaml:"steps"`
 }
 
-// TurnSpec is one named turn. Model overrides the run model when it is set.
-type TurnSpec struct {
+// StepSpec is one named step. Model overrides the turn model when it is set.
+type StepSpec struct {
 	Model  string `yaml:"model"`
 	System string `yaml:"system"`
 }
@@ -30,8 +30,8 @@ type TurnSpec struct {
 type Config struct {
 	Async  DriverConfig        `yaml:"async"`
 	Memory DriverConfig        `yaml:"memory"`
-	Runs   map[string]RunSpec  `yaml:"runs"`
 	Turns  map[string]TurnSpec `yaml:"turns"`
+	Steps  map[string]StepSpec `yaml:"steps"`
 }
 
 // DefaultConfig is the zero-setup local path. Both drivers are SQLite.
@@ -40,10 +40,10 @@ func DefaultConfig() Config {
 	return Config{
 		Async:  DriverConfig{Driver: "sqlite", DSN: "lorn-async.db"},
 		Memory: DriverConfig{Driver: "sqlite", DSN: "lorn.db"},
-		Runs: map[string]RunSpec{
-			"agent": {Model: "echo", Turns: []string{"reply"}},
-		},
 		Turns: map[string]TurnSpec{
+			"agent": {Model: "echo", Steps: []string{"reply"}},
+		},
+		Steps: map[string]StepSpec{
 			"reply": {},
 		},
 	}
@@ -62,11 +62,11 @@ func LoadConfig(path string) (Config, error) {
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, fmt.Errorf("lorn: config: %w", err)
 	}
-	if cfg.Runs == nil {
-		cfg.Runs = DefaultConfig().Runs
-	}
 	if cfg.Turns == nil {
 		cfg.Turns = DefaultConfig().Turns
+	}
+	if cfg.Steps == nil {
+		cfg.Steps = DefaultConfig().Steps
 	}
 	return cfg, nil
 }

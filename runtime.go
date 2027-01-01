@@ -69,26 +69,27 @@ func openMemory(ctx context.Context, cfg DriverConfig) (Memory, error) {
 	}
 }
 
-// SubmitRequest starts one run.
+// SubmitRequest starts one turn.
 type SubmitRequest struct {
-	Kind     string
+	Turn     string
 	Input    string
 	Model    string
 	Identity Identity
 }
 
-// Submit enqueues a run. It does not execute it. Call Drain to run the queue.
+// Submit enqueues a turn. It does not execute it. Call Drain to execute the queue.
+// The returned id is the turn id. The internal run uses the same id.
 func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error) {
-	kind := req.Kind
-	if kind == "" {
-		kind = "agent"
+	name := req.Turn
+	if name == "" {
+		name = "agent"
 	}
-	if _, ok := rt.cfg.Runs[kind]; !ok {
-		return "", fmt.Errorf("lorn: unknown run %q", kind)
+	if _, ok := rt.cfg.Turns[name]; !ok {
+		return "", fmt.Errorf("lorn: unknown turn %q", name)
 	}
 	rec := RunRecord{
 		ID:             uuid.NewString(),
-		Kind:           kind,
+		Turn:           name,
 		Input:          req.Input,
 		Model:          req.Model,
 		OrganizationID: req.Identity.OrganizationID,
@@ -118,40 +119,65 @@ func (rt *Runtime) Drain(ctx context.Context) error {
 	}
 }
 
-// Get loads a run and its turns.
-func (rt *Runtime) Get(ctx context.Context, id string) (RunRecord, []TurnRecord, error) {
+// Get loads a turn and its steps. It does not return the internal run.
+func (rt *Runtime) Get(ctx context.Context, id string) (Turn, error) {
 	rec, err := rt.async.Get(ctx, id)
 	if err != nil {
-		return RunRecord{}, nil, err
+		return Turn{}, err
 	}
-	turns, err := rt.mem.Turns(ctx, id)
+	stored, err := rt.mem.Steps(ctx, id)
 	if err != nil {
-		return RunRecord{}, nil, err
+		return Turn{}, err
 	}
-	return rec, turns, nil
+	steps := make([]Step, 0, len(stored))
+	for _, s := range stored {
+		steps = append(steps, Step{
+			ID: s.ID, Seq: s.Seq, Name: s.Name, Role: s.Role, Content: s.Content, Model: s.Model,
+		})
+	}
+	return Turn{
+		ID:             rec.ID,
+		Name:           rec.Turn,
+		Status:         rec.Status,
+		Input:          rec.Input,
+		Model:          rec.Model,
+		OrganizationID: rec.OrganizationID,
+		TenantID:       rec.TenantID,
+		UserID:         rec.UserID,
+		Steps:          steps,
+	}, nil
+}
+
+// Trace loads the internal run for a turn.
+func (rt *Runtime) Trace(ctx context.Context, id string) (Trace, error) {
+	rec, err := rt.async.Get(ctx, id)
+	if err != nil {
+		return Trace{}, err
+	}
+	return Trace{RunID: rec.ID, TurnID: rec.ID, Status: rec.Status, Error: rec.Error}, nil
 }
 
 func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
-	spec := rt.cfg.Runs[rec.Kind]
-	names := spec.Turns
+	spec := rt.cfg.Turns[rec.Turn]
+	names := spec.Steps
 	if len(names) == 0 {
 		names = []string{"reply"}
 	}
 	messages := []Message{{Role: "user", Content: rec.Input}}
 	for i, name := range names {
-		turn := rt.cfg.Turns[name]
-		if turn.System != "" {
-			messages = append(messages, Message{Role: "system", Content: turn.System})
+		step := rt.cfg.Steps[name]
+		if step.System != "" {
+			messages = append(messages, Message{Role: "system", Content: step.System})
 		}
-		model := firstNonEmpty(rec.Model, turn.Model, spec.Model, "echo")
+		model := firstNonEmpty(rec.Model, step.Model, spec.Model, "echo")
 		out, err := rt.llm.Complete(ctx, Completion{Model: model, Messages: messages})
 		if err != nil {
 			return err
 		}
 		messages = append(messages, Message{Role: "assistant", Content: out.Text})
-		if err := rt.mem.AppendTurn(ctx, TurnRecord{
+		if err := rt.mem.AppendStep(ctx, StepRecord{
 			ID:      uuid.NewString(),
-			RunID:   rec.ID,
+			TurnID:  rec.ID,
 			Seq:     i + 1,
 			Name:    name,
 			Role:    "assistant",

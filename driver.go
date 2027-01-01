@@ -11,10 +11,11 @@ var ErrEmpty = errors.New("lorn: no queued run")
 // ErrKafkaStub means the Kafka driver is selected but not implemented yet.
 var ErrKafkaStub = errors.New("lorn: kafka async driver is a stub")
 
-// RunRecord is one queued piece of work.
+// RunRecord is the internal execution of one turn.
+// In this draft the run id and the turn id are the same value.
 type RunRecord struct {
 	ID             string
-	Kind           string
+	Turn           string
 	Status         string
 	Input          string
 	Model          string
@@ -24,15 +25,46 @@ type RunRecord struct {
 	Error          string
 }
 
-// TurnRecord is one stored model call.
-type TurnRecord struct {
+// StepRecord is one stored model call inside a turn.
+type StepRecord struct {
 	ID      string
-	RunID   string
+	TurnID  string
 	Seq     int
 	Name    string
 	Role    string
 	Content string
 	Model   string
+}
+
+// Turn is the public view of a submitted turn and its steps.
+type Turn struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Status         string `json:"status"`
+	Input          string `json:"input"`
+	Model          string `json:"model,omitempty"`
+	OrganizationID string `json:"organizationId,omitempty"`
+	TenantID       string `json:"tenantId,omitempty"`
+	UserID         string `json:"userId,omitempty"`
+	Steps          []Step `json:"steps"`
+}
+
+// Step is one model call inside a turn.
+type Step struct {
+	ID      string `json:"id"`
+	Seq     int    `json:"seq"`
+	Name    string `json:"name"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	Model   string `json:"model"`
+}
+
+// Trace is the internal run for a turn. Callers ask for it on purpose.
+type Trace struct {
+	RunID  string `json:"runId"`
+	TurnID string `json:"turnId"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
 }
 
 // Async moves runs between queued, running, and a terminal status.
@@ -43,10 +75,10 @@ type Async interface {
 	Get(ctx context.Context, id string) (RunRecord, error)
 }
 
-// Memory stores turns. It does not decide which model runs.
+// Memory stores steps. It does not decide which model runs.
 type Memory interface {
-	AppendTurn(ctx context.Context, turn TurnRecord) error
-	Turns(ctx context.Context, runID string) ([]TurnRecord, error)
+	AppendStep(ctx context.Context, step StepRecord) error
+	Steps(ctx context.Context, turnID string) ([]StepRecord, error)
 }
 
 // Message is one chat message sent to a model.

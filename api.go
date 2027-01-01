@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-type runBody struct {
-	Run   string `json:"run"`
+type turnBody struct {
+	Turn  string `json:"turn"`
 	Input string `json:"input"`
 	Model string `json:"model"`
 }
@@ -18,8 +18,8 @@ type runBody struct {
 // A nil Auth accepts every request and stores an empty identity.
 func Handler(rt *Runtime) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/runs", func(w http.ResponseWriter, r *http.Request) {
-		var body runBody
+	mux.HandleFunc("POST /v1/turns", func(w http.ResponseWriter, r *http.Request) {
+		var body turnBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -29,8 +29,8 @@ func Handler(rt *Runtime) http.Handler {
 			writeErr(w, http.StatusUnauthorized, err)
 			return
 		}
-		runID, err := rt.Submit(r.Context(), SubmitRequest{
-			Kind: body.Run, Input: body.Input, Model: body.Model, Identity: id,
+		turnID, err := rt.Submit(r.Context(), SubmitRequest{
+			Turn: body.Turn, Input: body.Input, Model: body.Model, Identity: id,
 		})
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
@@ -40,24 +40,36 @@ func Handler(rt *Runtime) http.Handler {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
-		rec, turns, err := rt.Get(r.Context(), runID)
+		turn, err := rt.Get(r.Context(), turnID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"run": rec, "turns": turns})
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
 	})
-	mux.HandleFunc("GET /v1/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /v1/turns/{id}/trace", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := rt.identify(r); err != nil {
 			writeErr(w, http.StatusUnauthorized, err)
 			return
 		}
-		rec, turns, err := rt.Get(r.Context(), r.PathValue("id"))
+		trace, err := rt.Trace(r.Context(), r.PathValue("id"))
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"run": rec, "turns": turns})
+		writeJSON(w, http.StatusOK, map[string]any{"trace": trace})
+	})
+	mux.HandleFunc("GET /v1/turns/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := rt.identify(r); err != nil {
+			writeErr(w, http.StatusUnauthorized, err)
+			return
+		}
+		turn, err := rt.Get(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"turn": turn})
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "UP"})

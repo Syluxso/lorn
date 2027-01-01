@@ -17,7 +17,7 @@ type mcpCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// MCPHandler is a small MCP endpoint. It exposes one tool, lorn_run.
+// MCPHandler is a small MCP endpoint. It exposes one tool, lorn_turn.
 // The tool calls the same Runtime as the API and the CLI.
 func MCPHandler(rt *Runtime) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,12 +36,12 @@ func MCPHandler(rt *Runtime) http.Handler {
 		case "tools/list":
 			writeJSON(w, http.StatusOK, mcpResult(req.ID, map[string]any{
 				"tools": []map[string]any{{
-					"name":        "lorn_run",
-					"description": "Run one Lorn agent turn sequence.",
+					"name":        "lorn_turn",
+					"description": "Submit one Lorn turn.",
 					"inputSchema": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"run":   map[string]string{"type": "string"},
+							"turn":  map[string]string{"type": "string"},
 							"input": map[string]string{"type": "string"},
 							"model": map[string]string{"type": "string"},
 						},
@@ -55,15 +55,15 @@ func MCPHandler(rt *Runtime) http.Handler {
 				writeErr(w, http.StatusBadRequest, err)
 				return
 			}
-			var args runBody
+			var args turnBody
 			_ = json.Unmarshal(call.Arguments, &args)
 			id, err := rt.identify(r)
 			if err != nil {
 				writeErr(w, http.StatusUnauthorized, err)
 				return
 			}
-			runID, err := rt.Submit(r.Context(), SubmitRequest{
-				Kind: args.Run, Input: args.Input, Model: args.Model, Identity: id,
+			turnID, err := rt.Submit(r.Context(), SubmitRequest{
+				Turn: args.Turn, Input: args.Input, Model: args.Model, Identity: id,
 			})
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, err)
@@ -73,12 +73,12 @@ func MCPHandler(rt *Runtime) http.Handler {
 				writeErr(w, http.StatusBadGateway, err)
 				return
 			}
-			rec, turns, err := rt.Get(r.Context(), runID)
+			turn, err := rt.Get(r.Context(), turnID)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err)
 				return
 			}
-			raw, _ := json.Marshal(map[string]any{"run": rec, "turns": turns})
+			raw, _ := json.Marshal(map[string]any{"turn": turn})
 			writeJSON(w, http.StatusOK, mcpResult(req.ID, map[string]any{
 				"content": []map[string]string{{"type": "text", "text": string(raw)}},
 			}))
