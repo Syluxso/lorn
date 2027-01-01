@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="logo.jpg" alt="Lorn" width="200">
+  <img src="logo.svg" alt="Lorn" width="200">
 </p>
 
 <p align="center">
