@@ -1,0 +1,14 @@
+async:
+  driver: sqlite
+  dsn: lorn-async.db
+memory:
+  driver: sqlite
+  dsn: lorn.db
+runs:
+  agent:
+    model: echo
+    turns:
+      - reply
+turns:
+  reply:
+    model: ""

@@ -1,0 +1,134 @@
+package lorn
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	_ "modernc.org/sqlite"
+)
+
+// SQLiteAsync is the default async driver.
+type SQLiteAsync struct {
+	db *sql.DB
+}
+
+// OpenSQLiteAsync opens or creates a SQLite queue.
+func OpenSQLiteAsync(ctx context.Context, dsn string) (*SQLiteAsync, error) {
+	db, err := sql.Open("sqlite", sqliteDSN(dsn))
+	if err != nil {
+		return nil, err
+	}
+	s := &SQLiteAsync{db: db}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the database.
+func (s *SQLiteAsync) Close() error { return s.db.Close() }
+
+func (s *SQLiteAsync) migrate(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    input TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    organization_id TEXT NULL,
+    tenant_id TEXT NULL,
+    user_id TEXT NULL,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)`)
+	return err
+}
+
+// Enqueue inserts a queued run.
+func (s *SQLiteAsync) Enqueue(ctx context.Context, rec RunRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO runs (id, kind, status, input, model, organization_id, tenant_id, user_id)
+VALUES (?, ?, 'queued', ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Kind, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID))
+	if err != nil {
+		return fmt.Errorf("lorn: sqlite enqueue: %w", err)
+	}
+	return nil
+}
+
+// Claim takes the oldest queued run.
+func (s *SQLiteAsync) Claim(ctx context.Context) (RunRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var id string
+	err = tx.QueryRowContext(ctx, `
+SELECT id FROM runs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1`).Scan(&id)
+	if err == sql.ErrNoRows {
+		return RunRecord{}, ErrEmpty
+	}
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE runs SET status = 'running' WHERE id = ? AND status = 'queued'`, id); err != nil {
+		return RunRecord{}, err
+	}
+	rec, err := getRun(ctx, tx, id)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RunRecord{}, err
+	}
+	return rec, nil
+}
+
+// Complete marks a run completed or failed.
+func (s *SQLiteAsync) Complete(ctx context.Context, id, status, errText string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET status = ?, error = ? WHERE id = ?`, status, errText, id)
+	return err
+}
+
+// Get loads one run.
+func (s *SQLiteAsync) Get(ctx context.Context, id string) (RunRecord, error) {
+	return getRun(ctx, s.db, id)
+}
+
+type rowQuery interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func getRun(ctx context.Context, q rowQuery, id string) (RunRecord, error) {
+	var rec RunRecord
+	var org, tenant, user sql.NullString
+	err := q.QueryRowContext(ctx, `
+SELECT id, kind, status, input, model, organization_id, tenant_id, user_id, error
+FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Kind, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	rec.OrganizationID = org.String
+	rec.TenantID = tenant.String
+	rec.UserID = user.String
+	return rec, nil
+}
+
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func sqliteDSN(dsn string) string {
+	if dsn == "" {
+		dsn = "lorn.db"
+	}
+	return "file:" + dsn + "?_pragma=busy_timeout(5000)"
+}
