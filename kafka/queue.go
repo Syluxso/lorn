@@ -15,8 +15,7 @@ import (
 	"github.com/Syluxso/lorn/core"
 	"github.com/Syluxso/lorn/internal/codec"
 	"github.com/Syluxso/lorn/internal/runsql"
-	"github.com/Syluxso/lorn/postgres"
-	"github.com/Syluxso/lorn/sqlite"
+	_ "github.com/Syluxso/lorn/sqlite" // the default run store
 )
 
 const (
@@ -103,29 +102,17 @@ func StoreKind(cfg core.DriverConfig) string {
 }
 
 func openStore(ctx context.Context, cfg core.DriverConfig) (*runsql.Store, error) {
-	dsn := strings.TrimSpace(cfg.DSN)
-	switch StoreKind(cfg) {
-	case "postgres":
-		if dsn == "" {
-			return nil, fmt.Errorf("lorn: kafka postgres store needs a dsn")
-		}
-		a, err := postgres.OpenAsync(ctx, dsn)
-		if err != nil {
-			return nil, err
-		}
-		return a.Store, nil
-	case "sqlite":
-		if dsn == "" {
-			dsn = "lorn-async.db"
-		}
-		a, err := sqlite.OpenAsync(ctx, dsn)
-		if err != nil {
-			return nil, err
-		}
-		return a.Store, nil
-	default:
+	kind := StoreKind(cfg)
+	if kind != "sqlite" && kind != "postgres" {
 		return nil, fmt.Errorf("lorn: kafka store %q: use sqlite or postgres", cfg.Store)
 	}
+	dsn := strings.TrimSpace(cfg.DSN)
+	if kind == "postgres" && dsn == "" {
+		return nil, fmt.Errorf("lorn: kafka postgres store needs a dsn")
+	}
+	// The sqlite store is always linked in. The postgres store registers itself when
+	// the host imports github.com/Syluxso/lorn/postgres, so Kafka never pulls in pgx.
+	return runsql.OpenStore(ctx, kind, dsn)
 }
 
 // Close closes the Kafka client and the shared run store.

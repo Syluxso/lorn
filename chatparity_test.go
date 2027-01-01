@@ -6,18 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kfake"
-
 	"github.com/Syluxso/lorn/core"
-	"github.com/Syluxso/lorn/internal/pgtest"
-	"github.com/Syluxso/lorn/kafka"
 )
 
 // cpLLM records every call and answers with reply.
@@ -555,125 +549,5 @@ func TestStaleAttemptCannotSaveItsStep(t *testing.T) {
 	inv, _ := rt.Get(ctx, Scope{}, id)
 	if len(inv.Steps) != 0 {
 		t.Fatalf("stale step saved: %+v", inv.Steps)
-	}
-}
-
-// LORN-68 and LORN-63: two hosts share Postgres. One queues, the other runs;
-// the worker streams steps, the first host cancels and lists titled conversations.
-func TestChatParityAcrossTwoHostsOnPostgres(t *testing.T) {
-	dsn := pgtest.DSN(t)
-	ctx := context.Background()
-	open := func() (*Runtime, *eventLog) {
-		cfg := oneStep(t)
-		cfg.Async = DriverConfig{Driver: "postgres", DSN: dsn}
-		cfg.Memory = DriverConfig{Driver: "postgres", DSN: dsn}
-		rt, err := Open(ctx, cfg, &cpLLM{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = rt.Close() })
-		log := &eventLog{}
-		rt.Progress = log.hook
-		rt.Title = func(_ context.Context, req TitleRequest) (string, error) { return "Chat about " + req.Messages[0].Content, nil }
-		return rt, log
-	}
-	front, _ := open()
-	worker, workerLog := open()
-	alice := party("org-a", "t1", "alice")
-
-	id, err := front.Enqueue(ctx, EnqueueRequest{Input: "budgets", ConversationID: "c1", Identity: alice})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := worker.ExecuteUntilEmpty(ctx); err != nil {
-		t.Fatal(err)
-	}
-	inv, err := front.Get(ctx, limitedScope("org-a", "t1", "alice"), id)
-	if err != nil || inv.Status != "completed" || len(inv.Steps) != 1 {
-		t.Fatalf("front sees %+v %v", inv, err)
-	}
-	_ = worker.Close()
-	steps := 0
-	for _, ev := range workerLog.list() {
-		if ev.Kind == EventStep && ev.InvocationID == id && ev.Identity.UserID == "alice" {
-			steps++
-		}
-	}
-	if steps != 1 {
-		t.Fatalf("worker streamed %d steps", steps)
-	}
-
-	cancelled, err := front.Enqueue(ctx, EnqueueRequest{Input: "stop me", ConversationID: "c1", Identity: alice})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := front.Cancel(ctx, limitedScope("org-a", "t1", "alice"), cancelled); err != nil {
-		t.Fatal(err)
-	}
-	other, _ := open()
-	if err := other.ExecuteUntilEmpty(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := front.Get(ctx, Scope{}, cancelled); got.Status != "cancelled" || len(got.Steps) != 0 {
-		t.Fatalf("cancelled run %+v", got)
-	}
-
-	list, err := front.Conversations(ctx, limitedScope("org-a", "t1", "alice"))
-	if err != nil || len(list) != 1 || list[0].Title != "Chat about budgets" {
-		t.Fatalf("conversations %+v %v", list, err)
-	}
-}
-
-// LORN-68: Kafka with a Postgres store works across two processes with separate working directories.
-func TestKafkaWithPostgresStoreAcrossHosts(t *testing.T) {
-	dsn := pgtest.DSN(t)
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "lorn.runs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Cleanups run last-in first-out, so the runtimes close before the cluster does.
-	t.Cleanup(cluster.Close)
-	t.Setenv("LORN_QUEUE_KEY", "test-queue-key")
-	ctx := context.Background()
-	open := func(dir, group string) *Runtime {
-		t.Chdir(dir)
-		cfg := DefaultConfig()
-		cfg.Invocations["agent"] = InvocationSpec{Model: "echo", Steps: []string{"reply"}}
-		cfg.Steps["reply"] = StepSpec{}
-		cfg.Async = DriverConfig{Driver: "kafka", Brokers: strings.Join(cluster.ListenAddrs(), ","), Topic: "lorn.runs", Group: group, DSN: dsn}
-		cfg.Memory = DriverConfig{Driver: "postgres", DSN: dsn}
-		rt, err := Open(ctx, cfg, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = rt.Close() })
-		return rt
-	}
-	dirA, dirB := t.TempDir(), t.TempDir()
-	front := open(dirA, "front-only")
-	worker := open(dirB, "workers")
-
-	id, err := front.Enqueue(ctx, EnqueueRequest{Input: "across hosts"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := worker.ExecuteUntilEmpty(ctx); err != nil {
-		t.Fatal(err)
-	}
-	inv, err := front.Get(ctx, Scope{}, id)
-	if err != nil || inv.Status != "completed" || len(inv.Steps) != 1 || inv.Steps[0].Content != "across hosts" {
-		t.Fatalf("front sees %+v %v", inv, err)
-	}
-	for _, dir := range []string{dirA, dirB} {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.db"))
-		if len(files) != 0 {
-			t.Fatalf("a SQLite file was made in %s: %v", dir, files)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dirB, "lorn-async.db")); err == nil {
-		t.Fatal("worker used a local run store")
-	}
-	if kafka.StoreKind(DriverConfig{DSN: dsn}) != "postgres" {
-		t.Fatal("a postgres dsn did not pick the postgres store")
 	}
 }

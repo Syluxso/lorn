@@ -83,6 +83,13 @@ func (rt *Runtime) Close() error {
 // Config returns the live config. Callers may change model names on it.
 func (rt *Runtime) Config() *Config { return rt.cfg }
 
+// Async returns the queue driver the runtime opened. Type-assert it to reach a
+// driver's own methods, for example *kafka.Queue's Store.
+func (rt *Runtime) Async() Async { return rt.async }
+
+// Memory returns the memory driver the runtime opened.
+func (rt *Runtime) Memory() Memory { return rt.mem }
+
 func openAsync(ctx context.Context, cfg DriverConfig) (Async, error) {
 	name := strings.TrimSpace(cfg.Driver)
 	if name == "" {

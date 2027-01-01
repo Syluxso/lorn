@@ -18,8 +18,11 @@ Lorn is a library first, with a ready-made program on top. Use it either way:
 Both run the same code. The `lorn` program is just the first host of the public API. It has no private access that your program lacks.
 
 ```sh
-go run ./cmd/lorn invocation --input "hello"
+go install github.com/Syluxso/lorn/cmd/lorn@latest
+lorn invocation --input "hello"
 ```
+
+From a checkout, `go run ./cmd/lorn invocation --input "hello"` does the same.
 
 That command enqueues one invocation and waits. The default model, echo, repeats the input, so no API key is needed. The program prints the id, `completed`, and one step.
 
@@ -27,6 +30,8 @@ That command enqueues one invocation and waits. The default model, echo, repeats
 
 ```sh
 go get github.com/Syluxso/lorn
+go get github.com/Syluxso/lorn/postgres   # only if you use Postgres
+go get github.com/Syluxso/lorn/kafka      # only if you use Kafka
 ```
 
 ```go
@@ -48,7 +53,7 @@ inv, _ := rt.Get(ctx, lorn.Scope{}, id)
 fmt.Println(inv.Status, inv.Steps[0].Content) // completed hello
 ```
 
-A driver is compiled in only when you import its package. A program that imports only `lorn` and `lorn/sqlite` builds without Kafka or Postgres code. CI checks this on every push. If config names a driver whose package you did not import, `Open` tells you what to import:
+A driver is compiled in only when you import its package. Kafka and Postgres are separate Go modules, so a program that imports only `lorn` and `lorn/sqlite` has neither in its `go.mod` or `go.sum`, and downloads neither. CI checks this on every push. If config names a driver whose package you did not import, `Open` tells you what to import:
 
 ```text
 lorn: async driver "sqlite" is not registered; import _ "github.com/Syluxso/lorn/sqlite"
@@ -142,10 +147,33 @@ The SQLite and Postgres drivers implement every capability. They share their que
 
 Code under `internal/` can change in any release. Build against the public packages.
 
+### Modules
+
+Lorn is one repository with four modules you can depend on:
+
+| Module | Requires | Tag |
+| --- | --- | --- |
+| `github.com/Syluxso/lorn` | uuid, yaml, cobra, modernc SQLite | `v0.3.0` |
+| `github.com/Syluxso/lorn/postgres` | `lorn`, pgx | `postgres/v0.3.0` |
+| `github.com/Syluxso/lorn/kafka` | `lorn`, franz-go | `kafka/v0.3.0` |
+| `github.com/Syluxso/lorn/cmd/lorn` | `lorn`, `kafka`, `postgres` | `cmd/lorn/v0.3.0` |
+
+`internal/integration` is a fifth module with only the tests that combine drivers, such as Kafka with a Postgres run store.
+
+- **Use the same version of every Lorn module.** The driver modules use Lorn's internal packages, so they are released together and tested together.
+- **Kafka does not need Postgres.** Its run store is SQLite unless config picks Postgres. Then import `lorn/postgres` as well; Kafka finds it by name. Without the import, `Open` says so:
+
+  ```text
+  lorn: run store "postgres" is not registered: import _ "github.com/Syluxso/lorn/postgres"
+  ```
+
+- **Working on Lorn:** `go.work` at the root ties the modules to the checkout, so a change in one is seen by the others at once. `go test ./...` runs one module; CI runs it in each module directory. `GOWORK=off` builds a module on its own, as a user would.
+
 ## Changes in 0.3.0
 
 0.3.0 reorganises the module into the packages above. Behaviour is unchanged. Most programs need one new import line.
 
+- **Postgres and Kafka are their own modules.** `go get github.com/Syluxso/lorn/postgres` or `.../kafka` as well as `lorn`, at the same version. See [Modules](#modules).
 - **Import the drivers you use.** The root package no longer opens SQLite, Postgres or Kafka by itself. Add `_ "github.com/Syluxso/lorn/sqlite"` to keep the default config working, and `lorn/postgres` or `lorn/kafka` if config names them. The `lorn` program imports all three.
 - **Driver types moved and were renamed.**
   - `lorn.SQLiteAsync` and `lorn.OpenSQLiteAsync` are now `sqlite.Async` and `sqlite.OpenAsync`.
@@ -175,6 +203,7 @@ These are additions. Nothing that worked before changes.
 - **Fenced step writes.** A step written by an attempt that lost its lease is refused by the store itself, not only by the queue check before it.
 - **New status `cancelled`,** and new errors `lorn.ErrCancelled` and `lorn.ErrFinished`. HTTP maps both to `409`.
 - **Existing SQLite and Postgres files upgrade in place.** Open adds the new columns and tables.
+- **`rt.Async()` and `rt.Memory()`** return the drivers the runtime opened, so a host can reach a driver's own methods, for example `rt.Async().(*kafka.Queue).Store()`.
 
 ## At a glance
 
@@ -1129,6 +1158,7 @@ tr, _ := rt.Trace(ctx, lorn.Scope{}, id)       // internal run; tr.Usage is the 
 | `ServeMCP(ctx, in, out)` | MCP over stdio. |
 | `HTTPServer(addr, handler)` | An `http.Server` with the timeouts from config. A nil handler serves `HTTPHandler()`. |
 | `Config()` | The live config. Change a model on it and the next invocation uses the change. |
+| `Async()`, `Memory()` | The queue and memory drivers the runtime opened. Type-assert them to reach a driver's own methods. |
 | `Finish(ctx, id, status, errText)` | Ends a run. A replacement `Loop` calls it. |
 
 Pass `lorn.Scope{}` when `Auth` is nil. Pass the caller's scope when `Auth` is set.

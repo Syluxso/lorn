@@ -167,16 +167,6 @@ func TestEnqueueModelOverrideAndUnsetFallback(t *testing.T) {
 	}
 }
 
-func TestKafkaNeedsBrokers(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.Async.Driver = "kafka"
-	cfg.Async.Brokers = " "
-	_, err := Open(context.Background(), cfg, nil)
-	if err == nil || !strings.Contains(err.Error(), "needs brokers") {
-		t.Fatalf("got %v", err)
-	}
-}
-
 func TestAPIAndMCPShareTheLoop(t *testing.T) {
 	ctx := context.Background()
 	rt, err := Open(ctx, testConfig(t), nil)

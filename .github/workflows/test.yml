@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+# Lorn is several Go modules in one repo, tied together by go.work.
+env:
+  MODULES: . kafka postgres cmd/lorn internal/integration
+
 jobs:
   test:
     strategy:
@@ -17,9 +21,14 @@ jobs:
         with:
           go-version: "1.26"
       - name: vet
-        run: go vet ./...
+        shell: bash
+        run: for m in $MODULES; do (cd $m && go vet ./...) || exit 1; done
       - name: test
-        run: go test ./...
+        shell: bash
+        run: for m in $MODULES; do (cd $m && go test ./...) || exit 1; done
+      - name: each module builds on its own
+        shell: bash
+        run: GOWORK=off go build ./... && GOWORK=off go mod verify
       - name: package boundaries
         run: go test -count=1 -v ./internal/boundary
       - name: public names
@@ -58,4 +67,4 @@ jobs:
         with:
           go-version: "1.26"
       - name: test with postgres
-        run: go test -count=1 ./...
+        run: for m in $MODULES; do (cd $m && go test -count=1 ./...) || exit 1; done

@@ -1,5 +1,6 @@
 // Package pgtest gives each test its own Postgres schema.
-// Tests import it; no library code does.
+// Tests import it; no library code does. The test must also link the postgres
+// driver (import github.com/Syluxso/lorn/postgres), which registers database/sql "pgx".
 package pgtest
 
 import (
@@ -11,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // DSN returns LORN_POSTGRES_DSN pointed at a new, empty schema that is dropped

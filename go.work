@@ -1,0 +1,17 @@
+go 1.26.0
+
+use (
+	.
+	./cmd/lorn
+	./internal/integration
+	./kafka
+	./postgres
+)
+
+// The modules require each other at their release version. Until that version is
+// tagged, and whenever you work across modules, these point every one at this checkout.
+replace (
+	github.com/Syluxso/lorn v0.3.0 => ./
+	github.com/Syluxso/lorn/kafka v0.3.0 => ./kafka
+	github.com/Syluxso/lorn/postgres v0.3.0 => ./postgres
+)

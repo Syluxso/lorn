@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Syluxso/lorn/core"
@@ -498,4 +499,32 @@ ORDER BY created_at, id`), q.TenantID, q.TenantID, q.UserID, q.UserID, q.EntityI
 		out = append(out, rec)
 	}
 	return out, nil
+}
+
+// Opener opens a shared run store from a dsn.
+type Opener func(ctx context.Context, dsn string) (*Store, error)
+
+var (
+	openersMu sync.RWMutex
+	openers   = map[string]Opener{}
+)
+
+// RegisterStore makes a run store available by name, so the Kafka driver can use it
+// without importing that driver's module. The sqlite and postgres drivers register
+// themselves when imported.
+func RegisterStore(name string, open Opener) {
+	openersMu.Lock()
+	defer openersMu.Unlock()
+	openers[name] = open
+}
+
+// OpenStore opens the run store registered under name.
+func OpenStore(ctx context.Context, name, dsn string) (*Store, error) {
+	openersMu.RLock()
+	open := openers[name]
+	openersMu.RUnlock()
+	if open == nil {
+		return nil, fmt.Errorf("lorn: run store %q is not registered: import _ \"github.com/Syluxso/lorn/%s\"", name, name)
+	}
+	return open(ctx, dsn)
 }

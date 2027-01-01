@@ -1,6 +1,7 @@
 package boundary
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -95,6 +96,28 @@ func TestCmdUsesOnlyTheCLIInternally(t *testing.T) {
 	for _, line := range goList(t, `{{range .Imports}}{{.}} {{end}}`, mod+"/cmd/...") {
 		if strings.HasPrefix(line, mod+"/internal/") && line != mod+"/internal/cli" {
 			t.Errorf("cmd imports %s", line)
+		}
+	}
+}
+
+// LORN-77: the root module's own requirements never mention Kafka or Postgres, so a
+// program that embeds Lorn with SQLite has neither in its go.mod or go.sum.
+func TestRootModuleHasNoKafkaOrPostgres(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	cmd := exec.Command("go", "list", "-m", "all")
+	cmd.Dir = filepath.Join("..", "..")
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -m all: %v\n%s", err, out)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		for _, h := range []string{"github.com/twmb/franz-go", "github.com/jackc/pgx", mod + "/kafka", mod + "/postgres"} {
+			if strings.HasPrefix(line, h) {
+				t.Errorf("root module graph has %s", line)
+			}
 		}
 	}
 }

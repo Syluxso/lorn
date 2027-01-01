@@ -6,7 +6,8 @@
 //
 // The topic carries only a signed run id. Run status lives in a shared store:
 // SQLite (async.dsn is a file) for processes on one machine, or Postgres
-// (async.store: postgres, async.dsn a postgres URL) for workers on several hosts.
+// (async.store: postgres, async.dsn a postgres URL) for workers on several hosts;
+// the host must then also import github.com/Syluxso/lorn/postgres.
 // LORN_QUEUE_KEY is required.
 package kafka
 

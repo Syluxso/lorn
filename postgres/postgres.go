@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/Syluxso/lorn/core"
+	"github.com/Syluxso/lorn/internal/runsql"
 )
 
 func init() {
@@ -30,6 +31,16 @@ func init() {
 			return nil, fmt.Errorf("lorn: postgres memory driver needs a dsn")
 		}
 		return OpenMemory(ctx, cfg.DSN)
+	})
+	runsql.RegisterStore("postgres", func(ctx context.Context, dsn string) (*runsql.Store, error) {
+		if strings.TrimSpace(dsn) == "" {
+			return nil, fmt.Errorf("lorn: postgres run store needs a dsn")
+		}
+		a, err := OpenAsync(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		return a.Store, nil
 	})
 }
 

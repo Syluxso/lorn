@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Syluxso/lorn/core"
+	"github.com/Syluxso/lorn/internal/runsql"
 )
 
 func init() {
@@ -21,6 +22,13 @@ func init() {
 	})
 	core.RegisterMemory("sqlite", func(ctx context.Context, cfg core.DriverConfig) (core.Memory, error) {
 		return OpenMemory(ctx, dsnOr(cfg.DSN, "lorn.db"))
+	})
+	runsql.RegisterStore("sqlite", func(ctx context.Context, dsn string) (*runsql.Store, error) {
+		a, err := OpenAsync(ctx, dsnOr(dsn, "lorn-async.db"))
+		if err != nil {
+			return nil, err
+		}
+		return a.Store, nil
 	})
 }
 
@@ -35,17 +43,17 @@ func dsnOr(dsn, fallback string) string {
 func (m *Memory) DB() *sql.DB { return m.db }
 
 var (
-	_ core.Async        = (*Async)(nil)
-	_ core.ClaimByID    = (*Async)(nil)
-	_ core.Renewer      = (*Async)(nil)
-	_ core.Guarder      = (*Async)(nil)
-	_ core.Finder       = (*Async)(nil)
-	_ core.UsageSaver   = (*Async)(nil)
-	_ core.TreeCharger  = (*Async)(nil)
-	_ core.ChildCounter = (*Async)(nil)
-	_ core.FenceSaver   = (*Async)(nil)
-	_ core.Canceler     = (*Async)(nil)
-	_ core.Memory       = (*Memory)(nil)
+	_ core.Async             = (*Async)(nil)
+	_ core.ClaimByID         = (*Async)(nil)
+	_ core.Renewer           = (*Async)(nil)
+	_ core.Guarder           = (*Async)(nil)
+	_ core.Finder            = (*Async)(nil)
+	_ core.UsageSaver        = (*Async)(nil)
+	_ core.TreeCharger       = (*Async)(nil)
+	_ core.ChildCounter      = (*Async)(nil)
+	_ core.FenceSaver        = (*Async)(nil)
+	_ core.Canceler          = (*Async)(nil)
+	_ core.Memory            = (*Memory)(nil)
 	_ core.ContextStore      = (*Memory)(nil)
 	_ core.StepFencer        = (*Memory)(nil)
 	_ core.ConversationStore = (*Memory)(nil)
