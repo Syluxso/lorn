@@ -20,6 +20,8 @@ type RunRecord struct {
 	TenantID       string
 	UserID         string
 	Error          string
+	Envelope       string
+	Context        *bool
 }
 
 // StepRecord is one stored model call inside a turn.
@@ -40,6 +42,8 @@ type Turn struct {
 	Status         string `json:"status"`
 	Input          string `json:"input"`
 	Model          string `json:"model,omitempty"`
+	Envelope       string `json:"envelope,omitempty"`
+	Context        *bool  `json:"context,omitempty"`
 	OrganizationID string `json:"organizationId,omitempty"`
 	TenantID       string `json:"tenantId,omitempty"`
 	UserID         string `json:"userId,omitempty"`

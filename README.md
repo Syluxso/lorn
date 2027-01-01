@@ -71,6 +71,62 @@ models:
 
 `driver: kafka` with empty `brokers` fails at open. Kafka `Get` returns runs this process enqueued. The topic is the queue.
 
+## Envelopes
+
+An envelope is a named preset. It sets context, system text, allowed tools, output shape, and the starting model. The same `Runtime` loop runs all of them. `--model` still wins for that turn.
+
+Built-ins:
+
+| Name | Context | Output |
+| --- | --- | --- |
+| `chat` | true. Prior messages for this turn name are loaded. | The model text. |
+| `judge` | false | JSON verdict `pass`, `fail`, or `hold`, plus `reason`. Other text becomes `hold`. |
+| `servitor` | false | Double gate from the Servitor protocol. Input must be `servitor.v1`. Output must be `tool_calls` or `rejected`. |
+| `blind` | false | The model text. Current input only. |
+
+No envelope means context true and no system text. `context` omitted in JSON means true. `false` is shown. A later turn with context true sees user and assistant messages from earlier context-true turns of the same turn name. Context false does not read or write that history.
+
+```sh
+lorn turn --envelope chat --input "one"
+lorn turn --envelope chat --input "two"
+lorn turn --envelope blind --input "two"
+lorn turn --context false --input "solo"
+lorn turn --envelope judge --input "ship it"
+lorn turn --envelope servitor --input "hello"
+lorn turn --envelope servitor --model echo-live --input '{"envelope":"servitor.v1","intent":"card.claim.v1","payload":{"id":"1"}}'
+```
+
+Echo repeats the input, so judge and servitor show the gate result:
+
+```text
+58810e67-e95f-49dd-b484-190679d40392 completed
+1 echo {"verdict":"hold","reason":"model output is not a verdict"}
+```
+
+```text
+a147d6c9-b0aa-4ac5-869a-a6adf3eb4f3e completed
+1 echo {"rejected":true,"reason":"envelope is not servitor.v1"}
+```
+
+```text
+b35964c2-b87c-4405-81c6-306685b80e34 completed
+1 echo {"rejected":true,"reason":"model output is not tool calls"}
+```
+
+A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. A model that returns `{"tool_calls":[{"name":"card.claim","arguments":{"id":"1"}}]}` is stored as that JSON. A tool name outside the envelope `tools` list is rejected.
+
+```yaml
+turns:
+  agent:
+    envelope: chat
+    model: echo
+    steps: [reply]
+envelopes:
+  judge:
+    model: openai
+    tools: []
+```
+
 ## CLI
 
 From this repo. Errors print `error: ...` on stderr and the process exits non-zero.
@@ -91,6 +147,8 @@ go run ./cmd/lorn mcp --config lorn.yaml
 | `--turn` | `turn`, `run` | `agent` | Turn name in config. |
 | `--run` | `turn`, `run` | empty | Same as `--turn`, used only when `--turn` was not set. |
 | `--model` | `turn`, `run` | empty | Model override for this turn. |
+| `--envelope` | `turn`, `run` | empty | `chat`, `judge`, `servitor`, or `blind`. |
+| `--context` | `turn`, `run` | empty | `true` or `false`. Empty keeps the envelope default. |
 | `--trace` | `turn`, `run` | false | Also print the run id. |
 | `--addr` | `serve` | `:8080` | Listen address. |
 
@@ -134,7 +192,7 @@ run 9e859b8a-24ae-44af-8dd7-c71d0937b344
 {"status":"UP"}
 ```
 
-`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model` (optional).
+`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`. The last three are optional.
 
 Request:
 
@@ -195,7 +253,7 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"input":{"type":"string"},"model":{"type":"string"},"turn":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"context":{"type":"boolean"},"envelope":{"type":"string"},"input":{"type":"string"},"model":{"type":"string"},"turn":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
 ```
 
 `input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call.
@@ -212,7 +270,23 @@ Response. `result.content[0].text` is a JSON **string**. Parse it. It is not an 
 {"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"turn\":{\"id\":\"a6f5b4f4-ca65-4704-9d61-afddd02c8e29\",\"name\":\"agent\",\"status\":\"completed\",\"input\":\"hello\",\"steps\":[{\"id\":\"9c363d25-7358-454d-bfeb-dc3dbf205b29\",\"seq\":1,\"name\":\"reply\",\"role\":\"assistant\",\"content\":\"hello\",\"model\":\"echo\"}]}}","type":"text"}]}}
 ```
 
-Parsed `text`:
+`envelope` and `context` are optional. Judge call:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lorn_turn","arguments":{"envelope":"judge","input":"ship it"}}}
+```
+
+```json
+{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"turn\":{\"id\":\"1ef619ab-a982-447f-8d75-882871b3c9a3\",\"name\":\"agent\",\"status\":\"completed\",\"input\":\"ship it\",\"envelope\":\"judge\",\"context\":false,\"steps\":[{\"id\":\"188d3058-d0fe-48e8-a203-3d367388b5f0\",\"seq\":1,\"name\":\"reply\",\"role\":\"assistant\",\"content\":\"{\\\"verdict\\\":\\\"hold\\\",\\\"reason\\\":\\\"model output is not a verdict\\\"}\",\"model\":\"echo\"}]}}","type":"text"}]}}
+```
+
+Parsed judge `text`:
+
+```json
+{"turn":{"id":"1ef619ab-a982-447f-8d75-882871b3c9a3","name":"agent","status":"completed","input":"ship it","envelope":"judge","context":false,"steps":[{"id":"188d3058-d0fe-48e8-a203-3d367388b5f0","seq":1,"name":"reply","role":"assistant","content":"{\"verdict\":\"hold\",\"reason\":\"model output is not a verdict\"}","model":"echo"}]}}
+```
+
+Parsed `text` for the default echo turn:
 
 ```json
 {"turn":{"id":"a6f5b4f4-ca65-4704-9d61-afddd02c8e29","name":"agent","status":"completed","input":"hello","steps":[{"id":"9c363d25-7358-454d-bfeb-dc3dbf205b29","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}

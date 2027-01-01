@@ -33,6 +33,7 @@ func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 		llm = Router{cfg: rt.cfg, client: http.DefaultClient}
 	}
 	rt.llm = llm
+	rt.cfg.Envelopes = mergeEnvelopes(BuiltinEnvelopes(), rt.cfg.Envelopes)
 	return rt, nil
 }
 
@@ -83,6 +84,8 @@ type SubmitRequest struct {
 	Turn     string
 	Input    string
 	Model    string
+	Envelope string
+	Context  *bool
 	Identity Identity
 }
 
@@ -93,14 +96,21 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	if name == "" {
 		name = "agent"
 	}
-	if _, ok := rt.cfg.Turns[name]; !ok {
+	spec, ok := rt.cfg.Turns[name]
+	if !ok {
 		return "", fmt.Errorf("lorn: unknown turn %q", name)
+	}
+	envelope, withContext, err := rt.envelopeAndContext(spec, req)
+	if err != nil {
+		return "", err
 	}
 	rec := RunRecord{
 		ID:             uuid.NewString(),
 		Turn:           name,
 		Input:          req.Input,
 		Model:          req.Model,
+		Envelope:       envelope,
+		Context:        boolPtr(withContext),
 		OrganizationID: req.Identity.OrganizationID,
 		TenantID:       req.Identity.TenantID,
 		UserID:         req.Identity.UserID,
@@ -150,11 +160,20 @@ func (rt *Runtime) Get(ctx context.Context, id string) (Turn, error) {
 		Status:         rec.Status,
 		Input:          rec.Input,
 		Model:          rec.Model,
+		Envelope:       rec.Envelope,
+		Context:        publicContext(rec.Context),
 		OrganizationID: rec.OrganizationID,
 		TenantID:       rec.TenantID,
 		UserID:         rec.UserID,
 		Steps:          steps,
 	}, nil
+}
+
+func publicContext(v *bool) *bool {
+	if v == nil || *v {
+		return nil
+	}
+	return v
 }
 
 // Trace loads the internal run for a turn.
@@ -168,33 +187,90 @@ func (rt *Runtime) Trace(ctx context.Context, id string) (Trace, error) {
 
 func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 	spec := rt.cfg.Turns[rec.Turn]
+	env, err := rt.liveEnvelope(rec.Envelope)
+	if err != nil {
+		return err
+	}
 	names := spec.Steps
 	if len(names) == 0 {
 		names = []string{"reply"}
 	}
-	messages := []Message{{Role: "user", Content: rec.Input}}
+	withContext := rec.Context == nil || *rec.Context
+	var messages []Message
+	if env.System != "" {
+		messages = append(messages, Message{Role: "system", Content: env.System})
+	}
+	if withContext {
+		if store, ok := rt.mem.(ContextStore); ok {
+			prior, err := store.Prior(ctx, rec.Turn, rec.ID)
+			if err != nil {
+				return err
+			}
+			messages = append(messages, prior...)
+		}
+	}
+	if env.Output == "tool_calls" {
+		if err := validateServitorEnvelope(rec.Input); err != nil {
+			return rt.finishShaped(ctx, rec, names[0], "echo", rejectJSON(err.Error()), nil)
+		}
+	}
+	messages = append(messages, Message{Role: "user", Content: rec.Input})
+	var remembered []Message
+	if withContext {
+		remembered = append(remembered, Message{Role: "user", Content: rec.Input})
+	}
 	for i, name := range names {
 		step := rt.cfg.Steps[name]
+		callMessages := messages
 		if step.System != "" {
-			messages = append(messages, Message{Role: "system", Content: step.System})
+			callMessages = append(append([]Message{}, messages...), Message{Role: "system", Content: step.System})
 		}
-		model := firstNonEmpty(rec.Model, step.Model, spec.Model, "echo")
-		out, err := rt.llm.Complete(ctx, Completion{Model: model, Messages: messages})
+		model := firstNonEmpty(rec.Model, step.Model, spec.Model, env.Model, "echo")
+		out, err := rt.llm.Complete(ctx, Completion{Model: model, Messages: callMessages})
 		if err != nil {
 			return err
 		}
-		messages = append(messages, Message{Role: "assistant", Content: out.Text})
+		text, err := shapeOutput(env, out.Text)
+		if err != nil {
+			return err
+		}
+		messages = append(messages, Message{Role: "assistant", Content: text})
+		if withContext {
+			remembered = append(remembered, Message{Role: "assistant", Content: text})
+		}
 		if err := rt.mem.AppendStep(ctx, StepRecord{
 			ID:      uuid.NewString(),
 			TurnID:  rec.ID,
 			Seq:     i + 1,
 			Name:    name,
 			Role:    "assistant",
-			Content: out.Text,
+			Content: text,
 			Model:   out.Model,
 		}); err != nil {
 			return err
 		}
+	}
+	if withContext {
+		if store, ok := rt.mem.(ContextStore); ok {
+			if err := store.Remember(ctx, rec.Turn, rec.ID, remembered); err != nil {
+				return err
+			}
+		}
+	}
+	return rt.async.Complete(ctx, rec.ID, "completed", "")
+}
+
+func (rt *Runtime) finishShaped(ctx context.Context, rec RunRecord, name, model, text string, _ []Message) error {
+	if err := rt.mem.AppendStep(ctx, StepRecord{
+		ID:      uuid.NewString(),
+		TurnID:  rec.ID,
+		Seq:     1,
+		Name:    name,
+		Role:    "assistant",
+		Content: text,
+		Model:   model,
+	}); err != nil {
+		return err
 	}
 	return rt.async.Complete(ctx, rec.ID, "completed", "")
 }

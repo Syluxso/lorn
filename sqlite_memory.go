@@ -24,6 +24,10 @@ func OpenSQLiteMemory(ctx context.Context, dsn string) (*SQLiteMemory, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := m.migrateContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return m, nil
 }
 
@@ -75,4 +79,50 @@ FROM steps WHERE turn_id = ? ORDER BY seq`, turnID)
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+func (m *SQLiteMemory) migrateContext(ctx context.Context) error {
+	_, err := m.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS context_msgs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id TEXT NOT NULL,
+    turn_name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL
+)`)
+	return err
+}
+
+// Prior returns earlier messages for the same turn name.
+func (m *SQLiteMemory) Prior(ctx context.Context, turnName, exceptTurnID string) ([]Message, error) {
+	rows, err := m.db.QueryContext(ctx, `
+SELECT role, content FROM context_msgs
+WHERE turn_name = ? AND turn_id != ?
+ORDER BY id`, turnName, exceptTurnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var msg Message
+		if err := rows.Scan(&msg.Role, &msg.Content); err != nil {
+			return nil, err
+		}
+		out = append(out, msg)
+	}
+	return out, rows.Err()
+}
+
+// Remember stores messages for a later turn with context on.
+func (m *SQLiteMemory) Remember(ctx context.Context, turnName, turnID string, msgs []Message) error {
+	for i, msg := range msgs {
+		if _, err := m.db.ExecContext(ctx, `
+INSERT INTO context_msgs (turn_id, turn_name, seq, role, content)
+VALUES (?, ?, ?, ?, ?)`, turnID, turnName, i, msg.Role, msg.Content); err != nil {
+			return fmt.Errorf("lorn: sqlite context: %w", err)
+		}
+	}
+	return nil
 }

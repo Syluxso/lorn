@@ -18,8 +18,10 @@ type DriverConfig struct {
 
 // TurnSpec is one named turn. Steps lists step names in order.
 type TurnSpec struct {
-	Model string   `yaml:"model"`
-	Steps []string `yaml:"steps"`
+	Model    string   `yaml:"model"`
+	Steps    []string `yaml:"steps"`
+	Envelope string   `yaml:"envelope"`
+	Context  *bool    `yaml:"context"`
 }
 
 // StepSpec is one named step. Model overrides the turn model when it is set.
@@ -39,11 +41,12 @@ type ModelSpec struct {
 
 // Config is the live runtime config. Change it while the process runs.
 type Config struct {
-	Async  DriverConfig         `yaml:"async"`
-	Memory DriverConfig         `yaml:"memory"`
-	Turns  map[string]TurnSpec  `yaml:"turns"`
-	Steps  map[string]StepSpec  `yaml:"steps"`
-	Models map[string]ModelSpec `yaml:"models"`
+	Async     DriverConfig         `yaml:"async"`
+	Memory    DriverConfig         `yaml:"memory"`
+	Turns     map[string]TurnSpec  `yaml:"turns"`
+	Steps     map[string]StepSpec  `yaml:"steps"`
+	Models    map[string]ModelSpec `yaml:"models"`
+	Envelopes map[string]Envelope  `yaml:"envelopes"`
 }
 
 // DefaultConfig is the zero-setup local path. Both drivers are SQLite.
@@ -64,6 +67,7 @@ func DefaultConfig() Config {
 			"grok":   {Driver: "grok", BaseURL: "https://api.x.ai/v1", APIKeyEnv: "XAI_API_KEY", Model: "grok-4", Timeout: "60s"},
 			"claude": {Driver: "claude", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Model: "claude-sonnet-4-5", Timeout: "60s"},
 		},
+		Envelopes: BuiltinEnvelopes(),
 	}
 }
 
@@ -89,5 +93,6 @@ func LoadConfig(path string) (Config, error) {
 	if cfg.Models == nil {
 		cfg.Models = DefaultConfig().Models
 	}
+	cfg.Envelopes = mergeEnvelopes(BuiltinEnvelopes(), cfg.Envelopes)
 	return cfg, nil
 }

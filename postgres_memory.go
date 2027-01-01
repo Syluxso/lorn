@@ -24,6 +24,10 @@ func OpenPostgresMemory(ctx context.Context, dsn string) (*PostgresMemory, error
 		_ = db.Close()
 		return nil, err
 	}
+	if err := m.migrateContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return m, nil
 }
 
@@ -75,4 +79,50 @@ FROM lorn_steps WHERE turn_id = $1 ORDER BY seq`, turnID)
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+func (m *PostgresMemory) migrateContext(ctx context.Context) error {
+	_, err := m.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS lorn_context_msgs (
+    id BIGSERIAL PRIMARY KEY,
+    turn_id TEXT NOT NULL,
+    turn_name TEXT NOT NULL,
+    seq INT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL
+)`)
+	return err
+}
+
+// Prior returns earlier messages for the same turn name.
+func (m *PostgresMemory) Prior(ctx context.Context, turnName, exceptTurnID string) ([]Message, error) {
+	rows, err := m.db.QueryContext(ctx, `
+SELECT role, content FROM lorn_context_msgs
+WHERE turn_name = $1 AND turn_id <> $2
+ORDER BY id`, turnName, exceptTurnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var msg Message
+		if err := rows.Scan(&msg.Role, &msg.Content); err != nil {
+			return nil, err
+		}
+		out = append(out, msg)
+	}
+	return out, rows.Err()
+}
+
+// Remember stores messages for a later turn with context on.
+func (m *PostgresMemory) Remember(ctx context.Context, turnName, turnID string, msgs []Message) error {
+	for i, msg := range msgs {
+		if _, err := m.db.ExecContext(ctx, `
+INSERT INTO lorn_context_msgs (turn_id, turn_name, seq, role, content)
+VALUES ($1, $2, $3, $4, $5)`, turnID, turnName, i, msg.Role, msg.Content); err != nil {
+			return fmt.Errorf("lorn: postgres context: %w", err)
+		}
+	}
+	return nil
 }
