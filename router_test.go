@@ -1,9 +1,11 @@
 package lorn
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -42,5 +44,80 @@ func TestLiveModelRoute(t *testing.T) {
 	}
 	if gotModel != "/chat/completions" {
 		t.Fatalf("path %s", gotModel)
+	}
+}
+
+func TestLLMDriversAndEchoFallback(t *testing.T) {
+	ctx := context.Background()
+	var openaiPath, grokAuth, claudePath, claudeKey, claudeVer, claudeBody string
+	openaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openaiPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"from-openai"}}]}`))
+	}))
+	defer openaiSrv.Close()
+	grokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		grokAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"from-grok"}}]}`))
+	}))
+	defer grokSrv.Close()
+	claudeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claudePath = r.URL.Path
+		claudeKey = r.Header.Get("x-api-key")
+		claudeVer = r.Header.Get("anthropic-version")
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		claudeBody = buf.String()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"content":[{"text":"from-claude"}]}`))
+	}))
+	defer claudeSrv.Close()
+
+	t.Setenv("OPENAI_API_KEY", "sk-test")
+	t.Setenv("XAI_API_KEY", "xai-test")
+	t.Setenv("ANTHROPIC_API_KEY", "ant-test")
+
+	cfg := DefaultConfig()
+	cfg.Models["openai"] = ModelSpec{Driver: "openai", BaseURL: openaiSrv.URL, APIKeyEnv: "OPENAI_API_KEY", Model: "gpt-4o-mini"}
+	cfg.Models["grok"] = ModelSpec{Driver: "grok", BaseURL: grokSrv.URL, APIKeyEnv: "XAI_API_KEY", Model: "grok-4"}
+	cfg.Models["claude"] = ModelSpec{Driver: "claude", BaseURL: claudeSrv.URL, APIKeyEnv: "ANTHROPIC_API_KEY", Model: "claude-sonnet-4-5"}
+	r := Router{cfg: &cfg, client: http.DefaultClient}
+	messages := []Message{{Role: "system", Content: "be brief"}, {Role: "user", Content: "hello"}}
+
+	for _, name := range []string{"echo", "openai", "grok", "claude"} {
+		if _, ok := lookupLLM(name); !ok {
+			t.Fatalf("driver %s is not registered", name)
+		}
+	}
+
+	out, err := r.Complete(ctx, Completion{Model: "openai", Messages: messages})
+	if err != nil || out.Text != "from-openai" || openaiPath != "/chat/completions" {
+		t.Fatalf("openai out=%+v err=%v path=%s", out, err, openaiPath)
+	}
+	out, err = r.Complete(ctx, Completion{Model: "grok", Messages: messages})
+	if err != nil || out.Text != "from-grok" || grokAuth != "Bearer xai-test" {
+		t.Fatalf("grok out=%+v err=%v auth=%s", out, err, grokAuth)
+	}
+	out, err = r.Complete(ctx, Completion{Model: "claude", Messages: messages})
+	if err != nil || out.Text != "from-claude" || claudePath != "/v1/messages" || claudeKey != "ant-test" || claudeVer != "2023-06-01" {
+		t.Fatalf("claude out=%+v err=%v path=%s key=%s ver=%s", out, err, claudePath, claudeKey, claudeVer)
+	}
+	if !strings.Contains(claudeBody, `"system":"be brief"`) || strings.Contains(claudeBody, `"role":"system"`) {
+		t.Fatalf("claude body %s", claudeBody)
+	}
+
+	out, err = r.Complete(ctx, Completion{Model: "missing", Messages: messages})
+	if err != nil || out.Text != "hello" || out.Model != "missing" {
+		t.Fatalf("unknown model %+v err=%v", out, err)
+	}
+	out, err = r.Complete(ctx, Completion{Messages: messages})
+	if err != nil || out.Model != "echo" || out.Text != "hello" {
+		t.Fatalf("unset model %+v err=%v", out, err)
+	}
+	cfg.Models["bad"] = ModelSpec{Driver: "not-a-driver", BaseURL: "http://127.0.0.1:1"}
+	out, err = r.Complete(ctx, Completion{Model: "bad", Messages: messages})
+	if err != nil || out.Text != "hello" || out.Model != "bad" {
+		t.Fatalf("unknown driver %+v err=%v", out, err)
 	}
 }

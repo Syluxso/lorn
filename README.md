@@ -17,7 +17,7 @@ import "github.com/Syluxso/lorn"
 1. Config names the turn and the steps inside it.
 2. The async driver queues an internal run for that turn. SQLite is the default. Kafka is a stub you can select.
 3. The loop claims the run and calls the model once per step.
-4. Each step can name a different model. A model name maps to the echo driver or an OpenAI-compatible endpoint. Change the live config to route the next turn without a restart.
+4. Each step can name a different model. Submit can override that model for one turn. A model name maps to echo, openai, grok, or claude. An unknown name uses echo. Change the live config to route the next turn without a restart.
 5. The memory driver stores the steps. SQLite is the default. Postgres is available when you set its DSN.
 6. Auth is off unless you set `Runtime.Auth`. Empty identity fields stay null.
 

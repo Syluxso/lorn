@@ -56,7 +56,10 @@ func DefaultConfig() Config {
 			"reply": {},
 		},
 		Models: map[string]ModelSpec{
-			"echo": {Driver: "echo"},
+			"echo":   {Driver: "echo"},
+			"openai": {Driver: "openai", BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY", Model: "gpt-4o-mini"},
+			"grok":   {Driver: "grok", BaseURL: "https://api.x.ai/v1", APIKeyEnv: "XAI_API_KEY", Model: "grok-4"},
+			"claude": {Driver: "claude", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Model: "claude-sonnet-4-5"},
 		},
 	}
 }

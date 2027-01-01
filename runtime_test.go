@@ -102,6 +102,68 @@ func TestTurnNameChoosesModel(t *testing.T) {
 	}
 }
 
+func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Turns["agent"] = TurnSpec{Model: "echo-turn", Steps: []string{"reply"}}
+	cfg.Steps["reply"] = StepSpec{Model: "echo-step"}
+	rt, err := Open(ctx, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello", Model: "echo-submit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := rt.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Model != "echo-submit" || len(turn.Steps) != 1 || turn.Steps[0].Model != "echo-submit" || turn.Steps[0].Content != "hello" {
+		t.Fatalf("override %+v", turn)
+	}
+
+	id, err = rt.Submit(ctx, SubmitRequest{Input: "next"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turn, err = rt.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Steps[0].Model != "echo-step" {
+		t.Fatalf("step model %s", turn.Steps[0].Model)
+	}
+
+	reply := rt.Config().Steps["reply"]
+	reply.Model = ""
+	rt.Config().Steps["reply"] = reply
+	agent := rt.Config().Turns["agent"]
+	agent.Model = ""
+	rt.Config().Turns["agent"] = agent
+	id, err = rt.Submit(ctx, SubmitRequest{Input: "plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turn, err = rt.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Steps[0].Model != "echo" || turn.Steps[0].Content != "plain" {
+		t.Fatalf("unset fallback %+v", turn.Steps)
+	}
+}
+
 func TestKafkaStubSelectedByConfig(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Async.Driver = "kafka"
