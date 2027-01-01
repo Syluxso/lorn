@@ -71,7 +71,7 @@ func (m *PostgresMemory) AppendStep(ctx context.Context, step StepRecord) error 
 	_, err := m.db.ExecContext(ctx, `
 INSERT INTO lorn_steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-		step.ID, step.TurnID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total)
+		step.ID, step.InvocationID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total)
 	if err != nil {
 		return fmt.Errorf("lorn: postgres step: %w", err)
 	}
@@ -91,7 +91,7 @@ FROM lorn_steps WHERE turn_id = $1 ORDER BY seq`, turnID)
 	for rows.Next() {
 		var s StepRecord
 		var owner string
-		if err := rows.Scan(&s.ID, &s.TurnID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total); err != nil {
+		if err := rows.Scan(&s.ID, &s.InvocationID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total); err != nil {
 			return nil, err
 		}
 		s.Owner = decodeOwner(owner)
@@ -120,11 +120,11 @@ CREATE TABLE IF NOT EXISTS lorn_context_msgs (
 
 // Prior returns earlier messages for the same turn name and tenant.
 // An empty tenant is the single local scope.
-func (m *PostgresMemory) Prior(ctx context.Context, tenant, turnName, exceptTurnID string) ([]Message, error) {
+func (m *PostgresMemory) Prior(ctx context.Context, tenant, turnName, exceptInvocationID string) ([]Message, error) {
 	rows, err := m.db.QueryContext(ctx, `
 SELECT role, content FROM lorn_context_msgs
 WHERE turn_name = $1 AND turn_id <> $2 AND tenant = $3
-ORDER BY id`, turnName, exceptTurnID, tenant)
+ORDER BY id`, turnName, exceptInvocationID, tenant)
 	if err != nil {
 		return nil, err
 	}

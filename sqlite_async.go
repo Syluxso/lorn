@@ -75,11 +75,36 @@ func OpenSQLiteAsync(ctx context.Context, dsn string) (*SQLiteAsync, error) {
 // Close closes the database.
 func (s *SQLiteAsync) Close() error { return s.db.Close() }
 
+func (s *SQLiteAsync) hasColumn(ctx context.Context, name string) (bool, error) {
+	var found string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('runs') WHERE name = ?`, name).Scan(&found)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *SQLiteAsync) renameColumn(ctx context.Context, oldName, newName string) error {
+	hasOld, err := s.hasColumn(ctx, oldName)
+	if err != nil || !hasOld {
+		return err
+	}
+	hasNew, err := s.hasColumn(ctx, newName)
+	if err != nil || hasNew {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE runs RENAME COLUMN `+oldName+` TO `+newName)
+	return err
+}
+
 func (s *SQLiteAsync) migrate(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
-    turn TEXT NOT NULL,
+    invocation TEXT NOT NULL,
     status TEXT NOT NULL,
     input TEXT NOT NULL,
     model TEXT NOT NULL DEFAULT '',
@@ -87,52 +112,58 @@ CREATE TABLE IF NOT EXISTS runs (
     tenant_id TEXT NULL,
     user_id TEXT NULL,
     error TEXT NOT NULL DEFAULT '',
-    envelope TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT '',
     context TEXT NOT NULL DEFAULT '',
     max_loops INTEGER NOT NULL DEFAULT 0,
-    tool_mode TEXT NOT NULL DEFAULT '',
+    tool_policy TEXT NOT NULL DEFAULT '',
     entity_id TEXT NOT NULL DEFAULT '',
     owner TEXT NOT NULL DEFAULT '',
-    compaction TEXT NOT NULL DEFAULT '',
-    compaction_limit INTEGER NOT NULL DEFAULT 0,
+    compression TEXT NOT NULL DEFAULT '',
+    compression_limit INTEGER NOT NULL DEFAULT 0,
     usage_driver TEXT NOT NULL DEFAULT '',
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     total_tokens INTEGER NOT NULL DEFAULT 0,
+    parent_id TEXT NOT NULL DEFAULT '',
+    parent_type TEXT NOT NULL DEFAULT '',
+    inherited TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 )`)
 	if err != nil {
 		return err
 	}
-	var old string
-	err = s.db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('runs') WHERE name = 'kind'`).Scan(&old)
-	if err == sql.ErrNoRows {
-		return s.addRunColumns(ctx)
-	}
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `ALTER TABLE runs RENAME COLUMN kind TO turn`)
-	if err != nil {
-		return err
+	for _, pair := range [][2]string{
+		{"kind", "invocation"},
+		{"turn", "invocation"},
+		{"envelope", "mode"},
+		{"tool_mode", "tool_policy"},
+		{"compaction", "compression"},
+		{"compaction_limit", "compression_limit"},
+	} {
+		if err := s.renameColumn(ctx, pair[0], pair[1]); err != nil {
+			return err
+		}
 	}
 	return s.addRunColumns(ctx)
 }
 
 func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 	for _, col := range []struct{ name, decl string }{
-		{"envelope", "TEXT NOT NULL DEFAULT ''"},
+		{"mode", "TEXT NOT NULL DEFAULT ''"},
 		{"context", "TEXT NOT NULL DEFAULT ''"},
 		{"max_loops", "INTEGER NOT NULL DEFAULT 0"},
-		{"tool_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"tool_policy", "TEXT NOT NULL DEFAULT ''"},
 		{"entity_id", "TEXT NOT NULL DEFAULT ''"},
 		{"owner", "TEXT NOT NULL DEFAULT ''"},
-		{"compaction", "TEXT NOT NULL DEFAULT ''"},
-		{"compaction_limit", "INTEGER NOT NULL DEFAULT 0"},
+		{"compression", "TEXT NOT NULL DEFAULT ''"},
+		{"compression_limit", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_driver", "TEXT NOT NULL DEFAULT ''"},
 		{"input_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"output_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"total_tokens", "INTEGER NOT NULL DEFAULT 0"},
+		{"parent_id", "TEXT NOT NULL DEFAULT ''"},
+		{"parent_type", "TEXT NOT NULL DEFAULT ''"},
+		{"inherited", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var found string
 		err := s.db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('runs') WHERE name = ?`, col.name).Scan(&found)
@@ -152,9 +183,9 @@ func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 // Enqueue inserts a queued run.
 func (s *SQLiteAsync) Enqueue(ctx context.Context, rec RunRecord) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO runs (id, turn, status, input, model, organization_id, tenant_id, user_id, envelope, context, max_loops, tool_mode, entity_id, owner, compaction, compaction_limit, usage_driver)
-VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Turn, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Envelope, contextString(rec.Context), rec.MaxLoops, rec.ToolMode, rec.EntityID, encodeOwner(rec.Owner), rec.Compaction, rec.CompactionLimit, rec.UsageDriver)
+INSERT INTO runs (id, invocation, status, input, model, organization_id, tenant_id, user_id, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, parent_id, parent_type, inherited)
+VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Invocation, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Mode, contextString(rec.Context), rec.MaxLoops, rec.ToolPolicy, rec.EntityID, encodeOwner(rec.Owner), rec.Compression, rec.CompressionLimit, rec.UsageDriver, rec.ParentID, rec.ParentType, encodeMessages(rec.Inherited))
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite enqueue: %w", err)
 	}
@@ -191,6 +222,34 @@ SELECT id FROM runs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1`).Sc
 	return rec, nil
 }
 
+// ClaimID marks one queued run running. It does not take a different row.
+func (s *SQLiteAsync) ClaimID(ctx context.Context, id string) (RunRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE runs SET status = 'running' WHERE id = ? AND status = 'queued'`, id)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if n == 0 {
+		return RunRecord{}, fmt.Errorf("lorn: child invocation is not queued")
+	}
+	rec, err := getRun(ctx, tx, id)
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RunRecord{}, err
+	}
+	return rec, nil
+}
+
 // Complete marks a run completed or failed.
 func (s *SQLiteAsync) Complete(ctx context.Context, id, status, errText string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE runs SET status = ?, error = ? WHERE id = ?`, status, errText, id)
@@ -209,10 +268,10 @@ type rowQuery interface {
 func getRun(ctx context.Context, q rowQuery, id string) (RunRecord, error) {
 	var rec RunRecord
 	var org, tenant, user sql.NullString
-	var context, owner string
+	var context, owner, inherited string
 	err := q.QueryRowContext(ctx, `
-SELECT id, turn, status, input, model, organization_id, tenant_id, user_id, error, envelope, context, max_loops, tool_mode, entity_id, owner, compaction, compaction_limit, usage_driver, input_tokens, output_tokens, total_tokens
-FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Turn, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error, &rec.Envelope, &context, &rec.MaxLoops, &rec.ToolMode, &rec.EntityID, &owner, &rec.Compaction, &rec.CompactionLimit, &rec.UsageDriver, &rec.Usage.Input, &rec.Usage.Output, &rec.Usage.Total)
+SELECT id, invocation, status, input, model, organization_id, tenant_id, user_id, error, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, input_tokens, output_tokens, total_tokens, parent_id, parent_type, inherited
+FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Invocation, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error, &rec.Mode, &context, &rec.MaxLoops, &rec.ToolPolicy, &rec.EntityID, &owner, &rec.Compression, &rec.CompressionLimit, &rec.UsageDriver, &rec.Usage.Input, &rec.Usage.Output, &rec.Usage.Total, &rec.ParentID, &rec.ParentType, &inherited)
 	if err != nil {
 		return RunRecord{}, err
 	}
@@ -221,6 +280,7 @@ FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Turn, &rec.Status, &rec.Input, &
 	rec.UserID = user.String
 	rec.Context = parseContext(context)
 	rec.Owner = decodeOwner(owner)
+	rec.Inherited = decodeMessages(inherited)
 	return rec, nil
 }
 

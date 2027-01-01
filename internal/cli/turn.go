@@ -12,35 +12,47 @@ import (
 func submitTurn(cmd *cobra.Command, _ []string) error {
 	configPath, _ := cmd.Flags().GetString("config")
 	input, _ := cmd.Flags().GetString("input")
-	name, _ := cmd.Flags().GetString("turn")
-	if cmd.Flags().Changed("run") && !cmd.Flags().Changed("turn") {
+	name, _ := cmd.Flags().GetString("invocation")
+	if cmd.Flags().Changed("run") && !cmd.Flags().Changed("invocation") {
 		name, _ = cmd.Flags().GetString("run")
 	}
 	model, _ := cmd.Flags().GetString("model")
-	envelope, _ := cmd.Flags().GetString("envelope")
+	envelope, _ := cmd.Flags().GetString("mode")
 	contextFlag, _ := cmd.Flags().GetString("context")
 	withContext, err := lorn.ParseContextFlag(contextFlag)
 	if err != nil {
 		return err
 	}
 	maxLoops, _ := cmd.Flags().GetInt("max-loops")
-	toolMode, _ := cmd.Flags().GetString("tool-mode")
-	compaction, _ := cmd.Flags().GetString("compaction")
-	compactionLimit, _ := cmd.Flags().GetInt("compaction-limit")
+	toolPolicy, _ := cmd.Flags().GetString("tool-policy")
+	compression, _ := cmd.Flags().GetString("compression")
+	compressionLimit, _ := cmd.Flags().GetInt("compression-limit")
 	usageDriver, _ := cmd.Flags().GetString("usage")
 	entityID, _ := cmd.Flags().GetString("entity")
+	parentID, _ := cmd.Flags().GetString("parent")
+	parentType, _ := cmd.Flags().GetString("parent-type")
+	inheritFlag, _ := cmd.Flags().GetString("inherit-context")
+	inherit, err := lorn.ParseContextFlag(inheritFlag)
+	if err != nil {
+		return err
+	}
+	waitFlag, _ := cmd.Flags().GetString("wait")
+	wait, err := lorn.ParseContextFlag(waitFlag)
+	if err != nil {
+		return err
+	}
 	trace, _ := cmd.Flags().GetBool("trace")
-	return runTurn(configPath, input, name, model, envelope, withContext, maxLoops, toolMode, compaction, compactionLimit, usageDriver, entityID, trace)
+	return runTurn(configPath, input, name, model, envelope, withContext, maxLoops, toolPolicy, compression, compressionLimit, usageDriver, entityID, parentID, parentType, inherit, wait, trace)
 }
 
-func runTurn(configPath, input, name, model, envelope string, withContext *bool, maxLoops int, toolMode, compaction string, compactionLimit int, usageDriver, entityID string, trace bool) error {
+func runTurn(configPath, input, name, model, mode string, withContext *bool, maxLoops int, toolPolicy, compression string, compressionLimit int, usageDriver, entityID, parentID, parentType string, inherit, wait *bool, trace bool) error {
 
 	rt, err := openRuntime(configPath)
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	id, err := rt.Submit(ctx, lorn.SubmitRequest{Turn: name, Input: input, Model: model, Envelope: envelope, Context: withContext, MaxLoops: maxLoops, ToolMode: toolMode, Compaction: compaction, CompactionLimit: compactionLimit, Usage: usageDriver, EntityID: entityID})
+	id, err := rt.Submit(ctx, lorn.SubmitRequest{Invocation: name, Input: input, Model: model, Mode: mode, Context: withContext, MaxLoops: maxLoops, ToolPolicy: toolPolicy, Compression: compression, CompressionLimit: compressionLimit, Usage: usageDriver, EntityID: entityID, ParentID: parentID, ParentType: parentType, InheritContext: inherit, Wait: wait})
 	if err != nil {
 		return err
 	}
@@ -66,14 +78,14 @@ func runTurn(configPath, input, name, model, envelope string, withContext *bool,
 }
 
 var turnCmd = &cobra.Command{
-	Use:   "turn",
-	Short: "Submit one turn",
+	Use:   "invocation",
+	Short: "Submit one invocation",
 	RunE:  submitTurn,
 }
 
 var runCmd = &cobra.Command{
 	Use:   "run",
-	Short: "Submit one turn",
+	Short: "Submit one invocation",
 	RunE:  submitTurn,
 }
 
@@ -81,17 +93,21 @@ func init() {
 	for _, cmd := range []*cobra.Command{turnCmd, runCmd} {
 		cmd.Flags().String("config", "", "path to lorn.yaml")
 		cmd.Flags().String("input", "", "user input")
-		cmd.Flags().String("turn", "agent", "turn name from config")
-		cmd.Flags().String("run", "", "turn name from config")
-		cmd.Flags().String("model", "", "optional model override for this turn")
-		cmd.Flags().String("envelope", "", "preset: chat, judge, servitor, or blind")
-		cmd.Flags().String("context", "", "true or false; empty keeps the envelope default")
-		cmd.Flags().Int("max-loops", 0, "model-call cap when a tool mode is on; 0 keeps the config value")
-		cmd.Flags().String("tool-mode", "", "none, auto, required, sequential, or parallel")
-		cmd.Flags().String("compaction", "", "none, window, or a registered compactor")
-		cmd.Flags().Int("compaction-limit", 0, "message count that starts compaction; 0 keeps config")
+		cmd.Flags().String("invocation", "agent", "invocation name from config")
+		cmd.Flags().String("run", "", "invocation name from config")
+		cmd.Flags().String("model", "", "optional model override for this invocation")
+		cmd.Flags().String("mode", "", "preset: chat, judge, servitor, or blind")
+		cmd.Flags().String("context", "", "true or false; empty keeps the mode default")
+		cmd.Flags().Int("max-loops", 0, "model-call cap when a tool policy is on; 0 keeps the config value")
+		cmd.Flags().String("tool-policy", "", "none, auto, required, sequential, or parallel")
+		cmd.Flags().String("compression", "", "none, window, or a registered name")
+		cmd.Flags().Int("compression-limit", 0, "message count that starts compression; 0 keeps config")
 		cmd.Flags().String("usage", "", "none, provider, estimate, or a registered counter")
 		cmd.Flags().String("entity", "", "optional owner entity id")
+		cmd.Flags().String("parent", "", "parent invocation id")
+		cmd.Flags().String("parent-type", "", "parent type; invocation when parent is set and this is empty")
+		cmd.Flags().String("inherit-context", "", "true starts from the parent messages")
+		cmd.Flags().String("wait", "", "true runs this child before the caller continues")
 		cmd.Flags().Bool("trace", false, "print the internal run id")
 	}
 }

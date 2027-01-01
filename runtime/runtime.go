@@ -1,4 +1,4 @@
-// Package runtime is the optional long-running queue processor.
+// Package runtime is the optional long-running queue runtime.
 // Import it only when a process should keep claiming and executing runs.
 // The core lorn package does not import this package and does not start it.
 package runtime
@@ -32,9 +32,9 @@ var (
 
 func init() {
 	Register("poll", func(cfg lorn.Config, exec Exec) (Runtime, error) {
-		every, err := time.ParseDuration(cfg.Processor.Interval)
+		every, err := time.ParseDuration(cfg.Runtime.Interval)
 		if err != nil {
-			return nil, fmt.Errorf("lorn: processor interval: %w", err)
+			return nil, fmt.Errorf("lorn: runtime interval: %w", err)
 		}
 		if every <= 0 {
 			every = 250 * time.Millisecond
@@ -60,7 +60,7 @@ func lookup(name string) (Opener, bool) {
 
 // Off reports that config leaves the processor disabled.
 func Off(cfg lorn.Config) bool {
-	switch strings.ToLower(strings.TrimSpace(cfg.Processor.Driver)) {
+	switch strings.ToLower(strings.TrimSpace(cfg.Runtime.Driver)) {
 	case "", "none":
 		return true
 	default:
@@ -76,10 +76,10 @@ func Start(ctx context.Context, cfg lorn.Config, llm lorn.LLM) (Runtime, error) 
 	if Off(cfg) {
 		return idle{}, nil
 	}
-	name := strings.ToLower(strings.TrimSpace(cfg.Processor.Driver))
+	name := strings.ToLower(strings.TrimSpace(cfg.Runtime.Driver))
 	open, ok := lookup(name)
 	if !ok {
-		return nil, fmt.Errorf("lorn: unknown processor %q", cfg.Processor.Driver)
+		return nil, fmt.Errorf("lorn: unknown runtime %q", cfg.Runtime.Driver)
 	}
 	core, err := lorn.Open(ctx, cfg, llm)
 	if err != nil {
@@ -104,7 +104,7 @@ type Poller struct {
 // Run claims and executes until ctx is canceled.
 func (p *Poller) Run(ctx context.Context) error {
 	if p.Exec == nil {
-		return fmt.Errorf("lorn: processor has no exec")
+		return fmt.Errorf("lorn: runtime has no exec")
 	}
 	wait := p.Interval
 	if wait <= 0 {

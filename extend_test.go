@@ -6,11 +6,11 @@ import (
 	"testing"
 )
 
-func TestWindowCompactionKeepsTail(t *testing.T) {
+func TestWindowCompressionKeepsTail(t *testing.T) {
 	ctx := context.Background()
 	llm := &captureLLM{}
 	cfg := oneStepConfig(t)
-	cfg.Compaction = CompactionConfig{Driver: "window", Limit: 2}
+	cfg.Compression = CompressionConfig{Driver: "window", Limit: 2}
 	rt, err := Open(ctx, cfg, llm)
 	if err != nil {
 		t.Fatal(err)
@@ -29,16 +29,16 @@ func TestWindowCompactionKeepsTail(t *testing.T) {
 	}
 }
 
-func TestCompactionSkipsContextOff(t *testing.T) {
+func TestCompressionSkipsContextOff(t *testing.T) {
 	ctx := context.Background()
-	RegisterCompactor("fail-if-called", func(int) Compactor { return failCompactor{t: t} })
-	t.Cleanup(func() { RegisterCompactor("fail-if-called", func(int) Compactor { return WindowCompactor{} }) })
+	RegisterCompression("fail-if-called", func(int) Compactor { return failCompression{t: t} })
+	t.Cleanup(func() { RegisterCompression("fail-if-called", func(int) Compactor { return WindowCompression{} }) })
 	cfg := oneStepConfig(t)
 	rt, err := Open(ctx, cfg, &captureLLM{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "solo", Context: boolPtr(false), Compaction: "fail-if-called", CompactionLimit: 1}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "solo", Context: boolPtr(false), Compression: "fail-if-called", CompressionLimit: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
@@ -46,10 +46,10 @@ func TestCompactionSkipsContextOff(t *testing.T) {
 	}
 }
 
-type failCompactor struct{ t *testing.T }
+type failCompression struct{ t *testing.T }
 
-func (f failCompactor) Compact(context.Context, []Message) ([]Message, error) {
-	f.t.Fatal("compaction ran with context off")
+func (f failCompression) Compact(context.Context, []Message) ([]Message, error) {
+	f.t.Fatal("compression ran with context off")
 	return nil, nil
 }
 
@@ -66,11 +66,11 @@ func TestUnknownCompactor(t *testing.T) {
 	if err := rt.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "two", Compaction: "nope", CompactionLimit: 1}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "two", Compression: "nope", CompressionLimit: 1}); err != nil {
 		t.Fatal(err)
 	}
 	err = rt.Drain(ctx)
-	if err == nil || !strings.Contains(err.Error(), `unknown compactor "nope"`) {
+	if err == nil || !strings.Contains(err.Error(), `unknown compression "nope"`) {
 		t.Fatal(err)
 	}
 }

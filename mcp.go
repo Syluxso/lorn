@@ -20,7 +20,7 @@ type mcpCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// MCPHandler is the HTTP MCP endpoint. It exposes one tool, lorn_turn.
+// MCPHandler is the HTTP MCP endpoint. It exposes one tool, lorn_invocation.
 func MCPHandler(rt *Runtime) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req mcpRequest
@@ -63,23 +63,27 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 	case "tools/list":
 		return http.StatusOK, mcpResult(req.ID, map[string]any{
 			"tools": []map[string]any{{
-				"name":        "lorn_turn",
-				"description": "Submit one Lorn turn.",
+				"name":        "lorn_invocation",
+				"description": "Submit one Lorn invocation.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"turn":            map[string]string{"type": "string"},
-						"input":           map[string]string{"type": "string"},
-						"model":           map[string]string{"type": "string"},
-						"envelope":        map[string]string{"type": "string"},
-						"compaction":      map[string]string{"type": "string"},
-						"compactionLimit": map[string]string{"type": "number"},
-						"context":         map[string]string{"type": "boolean"},
-						"entityId":        map[string]string{"type": "string"},
-						"maxLoops":        map[string]string{"type": "number"},
-						"owner":           map[string]string{"type": "object"},
-						"toolMode":        map[string]string{"type": "string"},
-						"usage":           map[string]string{"type": "string"},
+						"invocation":       map[string]string{"type": "string"},
+						"input":            map[string]string{"type": "string"},
+						"model":            map[string]string{"type": "string"},
+						"mode":             map[string]string{"type": "string"},
+						"parentId":         map[string]string{"type": "string"},
+						"parentType":       map[string]string{"type": "string"},
+						"inheritContext":   map[string]string{"type": "boolean"},
+						"wait":             map[string]string{"type": "boolean"},
+						"compression":      map[string]string{"type": "string"},
+						"compressionLimit": map[string]string{"type": "number"},
+						"context":          map[string]string{"type": "boolean"},
+						"entityId":         map[string]string{"type": "string"},
+						"maxLoops":         map[string]string{"type": "number"},
+						"owner":            map[string]string{"type": "object"},
+						"toolPolicy":       map[string]string{"type": "string"},
+						"usage":            map[string]string{"type": "string"},
 					},
 					"required": []string{"input"},
 				},
@@ -97,7 +101,7 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 			return http.StatusUnauthorized, map[string]string{"error": err.Error()}
 		}
 		turnID, err := rt.Submit(ctx, SubmitRequest{
-			Turn: args.Turn, Input: args.Input, Model: args.Model, Envelope: args.Envelope, Context: args.Context, MaxLoops: args.MaxLoops, ToolMode: args.ToolMode, Compaction: args.Compaction, CompactionLimit: args.CompactionLimit, Usage: args.Usage, EntityID: args.EntityID, Owner: args.Owner, Identity: id,
+			Invocation: args.Invocation, Input: args.Input, Model: args.Model, Mode: args.Mode, Context: args.Context, MaxLoops: args.MaxLoops, ToolPolicy: args.ToolPolicy, Compression: args.Compression, CompressionLimit: args.CompressionLimit, Usage: args.Usage, EntityID: args.EntityID, Owner: args.Owner, ParentID: args.ParentID, ParentType: args.ParentType, InheritContext: args.InheritContext, Wait: args.Wait, Identity: id,
 		})
 		if err != nil {
 			return http.StatusBadRequest, map[string]string{"error": err.Error()}
@@ -109,7 +113,7 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 		if err != nil {
 			return http.StatusInternalServerError, map[string]string{"error": err.Error()}
 		}
-		raw, _ := json.Marshal(map[string]any{"turn": turn})
+		raw, _ := json.Marshal(map[string]any{"invocation": turn})
 		return http.StatusOK, mcpResult(req.ID, map[string]any{
 			"content": []map[string]string{{"type": "text", "text": string(raw)}},
 		})

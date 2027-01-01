@@ -19,4 +19,4 @@ A focused Go project that provides:
 ## Status
 
 Version 1.0.0 is in testing on the Lorn board.
-The public unit is a turn. A step is one model call. A run is the internal trace.
+The public unit is an invocation. A step is one model call. A run is the internal trace.

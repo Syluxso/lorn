@@ -13,8 +13,8 @@ import (
 )
 
 var processCmd = &cobra.Command{
-	Use:   "process",
-	Short: "Run the optional queue processor until interrupted",
+	Use:   "runtime",
+	Short: "Run the optional runtime until interrupted",
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		configPath, _ := cmd.Flags().GetString("config")
 		cfg, err := lorn.LoadConfig(configPath)
@@ -22,7 +22,7 @@ var processCmd = &cobra.Command{
 			return err
 		}
 		if runtime.Off(cfg) {
-			fmt.Fprintln(os.Stderr, "processor off")
+			fmt.Fprintln(os.Stderr, "runtime off")
 			return nil
 		}
 		proc, err := runtime.Start(cmd.Context(), cfg, nil)

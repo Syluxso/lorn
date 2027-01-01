@@ -2,21 +2,21 @@
 
 Headless async Go agent runtime. Module `github.com/Syluxso/lorn`. Version `1.0.0`. No harness. No chat app. One loop behind the library, the CLI, HTTP, and MCP.
 
-A **turn** is what you submit. A **step** is one model call in that turn. A **run** is the internal queue record. The run id equals the turn id. You see the run only on a trace.
+An **invocation** is what you submit. A **step** is one model call in that invocation. A **run** is the internal queue record. The run id equals the invocation id. You see the run only on a trace.
 
 ## Loop
 
-1. Config names the turn, its model, and its step names in order.
+1. Config names the invocation, its model, and its step names in order.
 2. `Submit` only enqueues a run. SQLite is the default queue (`lorn-async.db`). Enqueue does not start work.
 3. `ExecuteOne` claims and executes one run when the caller asks. `Drain` repeats that until the queue is empty, then returns. Neither starts a background process.
 4. Memory stores each step. SQLite is the default (`lorn.db`).
 5. The run status becomes `completed` or `failed`.
 
-`toolMode` chooses the tool path. `none` is the default. That path is one model pass for each named step. `auto`, `required`, `sequential`, and `parallel` pass tool definitions on the last step and execute tool calls. `maxLoops` caps those model calls. The default is `8`. A per-turn value wins. `0` keeps the config value. `toolMode` `none` ignores `maxLoops`.
+`toolPolicy` chooses the tool path. `none` is the default. That path is one model pass for each named step. `auto`, `required`, `sequential`, and `parallel` pass tool definitions on the last step and execute tool calls. `maxLoops` caps those model calls. The default is `8`. A per-invocation value wins. `0` keeps the config value. `toolPolicy` `none` ignores `maxLoops`.
 
-`lorn turn`, `lorn serve`, and `lorn mcp` call `Drain` after submit because that command asked for the result. The long-running processor is not part of those commands.
+`lorn invocation`, `lorn run`, `lorn serve`, and `lorn mcp` call `Drain` after submit because that command asked for the result. The long-running runtime is not part of those commands.
 
-Model for a step, first non-empty wins: submit `--model` / JSON `model`, then the step `model`, then the turn `model`, then the envelope `model`, then `echo`.
+Model for a step, first non-empty wins: submit `--model` / JSON `model`, then the step `model`, then the invocation `model`, then the mode `model`, then `echo`.
 
 An unknown model name uses echo. The step still records the name you sent. A driver name that is not registered returns `lorn: unknown model driver "..."`.
 
@@ -24,13 +24,13 @@ An unknown model name uses echo. The step still records the name you sent. A dri
 
 HTTP models time out. Empty `timeout` means `60s`. `echo` ignores `timeout`.
 
-The CLI loads config once per process. `lorn serve` keeps that config in memory. There is no reload endpoint. Code that holds `*Runtime` can change `Runtime.Config()` and the next turn uses it.
+The CLI loads config once per process. `lorn serve` keeps that config in memory. There is no reload endpoint. Code that holds `*Runtime` can change `Runtime.Config()` and the next invocation uses it.
 
 Call `RegisterAsync`, `RegisterMemory`, and `RegisterLLM` before `Open`. The name in config selects the driver.
 
 ## Config
 
-Zero flags uses the defaults: SQLite, turn `agent`, step `reply`, model `echo`. Copy `lorn.example.yaml` to override.
+Zero flags uses the defaults: SQLite, invocation `agent`, step `reply`, model `echo`. Copy `lorn.example.yaml` to override.
 
 ```yaml
 async:
@@ -42,26 +42,27 @@ async:
 memory:
   driver: sqlite          # sqlite | postgres | a RegisterMemory name
   dsn: lorn.db            # postgres: postgres://user:pass@host/db?sslmode=disable
-processor:
+runtime:
   driver: none            # none | poll | a runtime.Register name
   interval: 250ms         # sleep after an empty database claim
-maxLoops: 8               # cap for tool modes; mode none ignores this
-compaction:
-  driver: none            # none | window | a RegisterCompactor name
-  limit: 0                # compact when context has more messages than this
+maxLoops: 8               # cap when a tool policy is on; toolPolicy none ignores this
+compression:
+  driver: none            # none | window | a RegisterCompression name
+  limit: 0                # compress when context has more messages than this
 usage:
   driver: none            # none | provider | estimate | a RegisterUsage name
   missing: ignore         # ignore | estimate
   fields: [input, output, total]
-turns:
+invocations:
   agent:
     model: echo
     steps: [reply]
     maxLoops: 0           # 0 uses the config value
-    toolMode: none        # none | auto | required | sequential | parallel
+    toolPolicy: none      # none | auto | required | sequential | parallel
+    mode: ""              # chat | judge | servitor | blind | a config mode
 steps:
   reply:
-    model: ""             # empty inherits the turn model
+    model: ""             # empty inherits the invocation model
     system: ""            # optional system message sent before the call
 models:
   echo:
@@ -90,22 +91,22 @@ models:
 
 An empty tenant id is one local scope. A set tenant id keeps context history inside that tenant. `Get` by id is not filtered. The queue worker claims every tenant. `Find` filters by tenant, user, entity, and owner keys.
 
-## Compaction
+## Compression
 
-Compaction is off by default. It runs only when context is on, the driver is not `none`, and the prior message count is above `limit`. The stored history stays complete. The model sees the compacted list.
+Compression is off by default. It runs only when context is on, the driver is not `none`, and the prior message count is above `limit`. The stored history stays complete. The model sees the shorter list.
 
-`window` keeps the last `limit` messages. Register another strategy before the turn:
+`window` keeps the last `limit` messages. Register another strategy before the invocation:
 
 ```go
-lorn.RegisterCompactor("mine", func(limit int) lorn.Compactor { return mine{n: limit} })
+lorn.RegisterCompression("mine", func(limit int) lorn.Compactor { return mine{n: limit} })
 ```
 
-The submit value wins, then the turn `compaction`, then config. An unknown name returns `lorn: unknown compactor "..."`. `limit` `0` does not compact.
+The submit value wins, then the invocation `compression`, then config. An unknown name returns `lorn: unknown compression "..."`. `limit` `0` does not compress.
 
 ```yaml
-turns:
+invocations:
   agent:
-    compaction:
+    compression:
       driver: window
       limit: 8
 ```
@@ -118,78 +119,75 @@ Usage is off by default. `none` stores no counts. The run still completes.
 
 `fields` chooses which of `input`, `output`, and `total` are kept. A custom counter uses `RegisterUsage`. An unknown name returns `lorn: unknown usage counter "..."`.
 
-Counts are stored on the step, summed onto the turn, and stored on the run. The trace shows the run total. Zeros are omitted from JSON.
+Counts are stored on the step, summed onto the invocation, and stored on the run. The trace shows the run total. A zero usage object is omitted from JSON.
 
 ## Owner
 
-`tenantId`, `userId`, `entityId`, and `owner` are optional. Empty values are omitted. When you set them, the run, the turn, and each step store them. `Find` returns the matching turns.
+`tenantId`, `userId`, `entityId`, and `owner` are optional. Empty values are omitted. When you set them, the run, the invocation, and each step store them. `Find` returns the matching invocations.
 
 ```go
 id, _ := rt.Submit(ctx, lorn.SubmitRequest{
     Input: "hello", EntityID: "card-1", Owner: map[string]string{"agent": "a1"},
     Identity: lorn.Identity{TenantID: "t1", UserID: "u1"},
 })
-turns, _ := rt.Find(ctx, lorn.OwnerQuery{EntityID: "card-1"})
+invocations, _ := rt.Find(ctx, lorn.OwnerQuery{EntityID: "card-1"})
 ```
 
-## Envelopes
+## Modes
 
-An envelope is a named preset. It sets context, system text, allowed tools, tool mode, output shape, and the starting model. The same `Runtime` loop runs all of them. `--model` still wins for that turn. Submit `toolMode` wins over the turn, then the envelope. An unknown mode returns `lorn: unknown tool mode "..."`.
+A mode is a named preset. It sets context, system text, allowed tools, tool policy, output shape, and the starting model. The same `Runtime` loop runs all of them. `--model` still wins for that invocation. Submit `toolPolicy` wins over the invocation, then the mode. An unknown tool policy returns `lorn: unknown tool policy "..."`. An unknown mode returns `lorn: unknown mode "..."`.
 
 Built-ins:
 
 | Name | Context | Output |
 | --- | --- | --- |
-| `chat` | true. Prior messages for this turn name are loaded. | The model text. |
+| `chat` | true. Prior messages for this invocation name are loaded. | The model text. |
 | `judge` | false | JSON verdict `pass`, `fail`, or `hold`, plus `reason`. Other text becomes `hold`. |
-| `servitor` | false | Double gate from the Servitor protocol. Input must be `servitor.v1`. Output must be `tool_calls` or `rejected`. |
+| `servitor` | false | Double gate. Input must be a Servitor `servitor.v1` payload. Output must be `tool_calls` or `rejected`. |
 | `blind` | false | The model text. Current input only. |
 
-No envelope means context true and no system text. `context` omitted in JSON means true. `false` is shown. A later turn with context true sees the user, assistant, and tool messages from earlier context-true turns of the same turn name. Context false does not read or write that history.
+No mode means context true and no system text. `context` omitted in JSON means true. `false` is shown. A later invocation with context true sees the user, assistant, and tool messages from earlier context-true invocations of the same name. Context false does not read or write that history.
+
+The Servitor payload keeps its own field name `envelope`. That word is the external protocol, not Lorn's mode. A rejected payload stores `envelope is not servitor.v1`. Do not rename that string.
 
 ```sh
-lorn turn --envelope chat --input "one"
-lorn turn --envelope chat --input "two"
-lorn turn --envelope blind --input "two"
-lorn turn --context false --input "solo"
-lorn turn --envelope judge --input "ship it"
-lorn turn --envelope servitor --input "hello"
-lorn turn --envelope servitor --model echo-live --input '{"envelope":"servitor.v1","intent":"card.claim.v1","payload":{"id":"1"}}'
+lorn invocation --mode chat --input "one"
+lorn invocation --mode chat --input "two"
+lorn invocation --mode blind --input "two"
+lorn invocation --context false --input "solo"
+lorn invocation --mode judge --input "ship it"
+lorn invocation --mode servitor --input "hello"
+lorn invocation --mode servitor --model echo-live --input '{"envelope":"servitor.v1","intent":"card.claim.v1","payload":{"id":"1"}}'
 ```
 
 Echo repeats the input, so judge and servitor show the gate result:
 
 ```text
-58810e67-e95f-49dd-b484-190679d40392 completed
+4e109d60-8040-4e8b-bdfe-f2681684e997 completed
 1 echo {"verdict":"hold","reason":"model output is not a verdict"}
 ```
 
 ```text
-a147d6c9-b0aa-4ac5-869a-a6adf3eb4f3e completed
+1c827a93-d0ba-4a00-826f-7770864f84fe completed
 1 echo {"rejected":true,"reason":"envelope is not servitor.v1"}
 ```
 
-```text
-b35964c2-b87c-4405-81c6-306685b80e34 completed
-1 echo {"rejected":true,"reason":"model output is not tool calls"}
-```
-
-A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. A model that returns `{"tool_calls":[{"name":"card.claim","arguments":{"id":"1"}}]}` is stored as that JSON. The servitor envelope checks that shape. A tool name outside its `tools` list is rejected in the stored text. Servitor does not call a registered tool unless `toolMode` is not `none`.
+A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. A model that returns `{"tool_calls":[{"name":"card.claim","arguments":{"id":"1"}}]}` is stored as that JSON. The servitor mode checks that shape. A tool name outside its `tools` list is rejected in the stored text. Servitor does not call a registered tool unless `toolPolicy` is not `none`.
 
 ## Tools
 
-Tools are optional. Nothing is registered at `Open`. Zero tools still completes the turn. `toolMode` `none` does not send tools and does not execute tool calls.
+Tools are optional. Nothing is registered at `Open`. Zero tools still completes the invocation. `toolPolicy` `none` does not send tools and does not execute tool calls.
 
 ```go
 lorn.RegisterTool(lorn.EchoTool{}) // name echo_args; returns the arguments as JSON
 lorn.RegisterBasicTools()          // registers EchoTool only
 ```
 
-`RegisterTool` replaces the same name. `UnregisterTool` removes one. Call these before the turn runs.
+`RegisterTool` replaces the same name. `UnregisterTool` removes one. Call these before the invocation runs.
 
 A tool may add `Parameters() map[string]any`. That value is the JSON Schema. A tool without it sends `{"type":"object","properties":{}}`. `EchoTool` sends `{"type":"object","additionalProperties":true}`.
 
-The loop sends this shape on `Completion.Tools` when the mode is not `none` and at least one tool is visible:
+The loop sends this shape on `Completion.Tools` when the policy is not `none` and at least one tool is visible:
 
 ```json
 [{"name":"echo_args","description":"Returns the arguments as JSON.","parameters":{"type":"object","additionalProperties":true}}]
@@ -201,39 +199,39 @@ The model asks for a tool with this text. Live drivers also accept native tool-c
 {"tool_calls":[{"name":"echo_args","arguments":{"x":1}}]}
 ```
 
-| Mode | Behavior |
+| Policy | Behavior |
 | --- | --- |
 | `none` | No tool definitions. No tool execution. One pass per named step. |
 | `auto` | Send the visible tools. Run every returned call, in order. Call the model again with the results. |
-| `required` | Same execution as `auto`. The first reply must contain a tool call. Otherwise the run fails with `lorn: tool mode required got no tool call`. No visible tool fails with `lorn: tool mode required needs a tool`. |
+| `required` | Same execution as `auto`. The first reply must contain a tool call. Otherwise the run fails with `lorn: tool policy required got no tool call`. No visible tool fails with `lorn: tool policy required needs a tool`. |
 | `sequential` | Same as `auto`, but only the first tool call in a reply runs. The model can ask for the next call. |
 | `parallel` | Same as `auto`, but the calls in one reply run together. Results stay in request order. |
 
 The tool path runs on the last named step. It stops when the model returns no tool calls, or when model calls reach `maxLoops`. `maxLoops` `1` still sends the definitions. It does not run a follow-up call, so it does not execute tools.
 
-`lorn turn --tool-mode auto --input hello` with the echo model prints the input. Echo does not emit a tool call, so no tool runs:
+`lorn invocation --tool-policy auto --input hello` with the echo model prints the input. Echo does not emit a tool call, so no tool runs:
 
 ```text
-3cd566f3-8177-4de0-8e73-58a2317919cd completed
+813dc6e1-1a1a-46d7-a1d7-33d65890d1e9 completed
 1 echo hello
 ```
 
-This library run registers `echo_args`. The model is a stub. The first reply is one tool call. The second reply is the final text. `toolMode` is `auto`. `maxLoops` is `4`. Context is false. The CLI prints `seq`, model, and content. It does not print the step name. The JSON step `name` is `echo_args` on the tool step.
+This library run registers `echo_args`. The model is a stub. The first reply is one tool call. The second reply is the final text. `toolPolicy` is `auto`. `maxLoops` is `4`. Context is false. The CLI prints `seq`, model, and content. It does not print the step name. The JSON step `name` is `echo_args` on the tool step.
 
 ```text
-76aa88a5-df8f-4354-93a6-20bd8d279063 completed
+5aace2ab-fb33-4d0c-a84b-a424f2d2e6ec completed
 1 echo {"tool_calls":[{"name":"echo_args","arguments":{"x":1}}]}
 2 echo {"result":"{\"x\":1}"}
 3 echo sum is 2
 ```
 
 ```json
-{"turn":{"id":"76aa88a5-df8f-4354-93a6-20bd8d279063","name":"agent","status":"completed","input":"sum","context":false,"steps":[{"id":"311b8714-76a3-4753-880e-5f28981fa9ea","seq":1,"name":"reply","role":"assistant","content":"{\"tool_calls\":[{\"name\":\"echo_args\",\"arguments\":{\"x\":1}}]}","model":"echo"},{"id":"2b8b59d6-0a38-4945-8e8c-2695b0dd1adb","seq":2,"name":"echo_args","role":"tool","content":"{\"result\":\"{\\\"x\\\":1}\"}","model":"echo"},{"id":"dbfe7805-43c4-460c-9f56-c9f018a25cdb","seq":3,"name":"reply","role":"assistant","content":"sum is 2","model":"echo"}]}}
+{"invocation":{"id":"5aace2ab-fb33-4d0c-a84b-a424f2d2e6ec","name":"agent","status":"completed","input":"sum","context":false,"steps":[{"id":"97204cf3-35ba-4bf0-8894-c32491446d1d","seq":1,"name":"reply","role":"assistant","content":"{\"tool_calls\":[{\"name\":\"echo_args\",\"arguments\":{\"x\":1}}]}","model":"echo"},{"id":"f6b03a79-9cb5-416b-980d-01c37710663b","seq":2,"name":"echo_args","role":"tool","content":"{\"result\":\"{\\\"x\\\":1}\"}","model":"echo"},{"id":"fd2f3b39-4848-4069-be6e-b0da5eb873f7","seq":3,"name":"reply","role":"assistant","content":"sum is 2","model":"echo"}]}}
 ```
 
-Each result is a step with role `tool`. The step name is the tool name. The content is JSON: `{"result":"..."}` or `{"error":"..."}`. A context-true turn stores that message. The next model call in the same turn sees it.
+Each result is a step with role `tool`. The step name is the tool name. The content is JSON: `{"result":"..."}` or `{"error":"..."}`. A context-true invocation stores that message. The next model call in the same invocation sees it.
 
-An empty envelope `tools` list allows every registered tool. A non-empty list is the allow list. Only those names are sent to the model. A call outside the list, a missing tool, or a `Call` error is a tool step. The turn still completes.
+An empty mode `tools` list allows every registered tool. A non-empty list is the allow list. Only those names are sent to the model. A call outside the list, a missing tool, or a `Call` error is a tool step. The invocation still completes.
 
 `Runtime.Loop` is `DefaultLoop` after `Open`. A nil loop uses `DefaultLoop`. Embed `DefaultLoop` to keep the default path, or replace `Loop` and call `Finish` when the run ends.
 
@@ -254,27 +252,49 @@ func (stop) Run(ctx context.Context, rt *lorn.Runtime, rec lorn.RunRecord) error
 ```
 
 ```yaml
-turns:
+invocations:
   agent:
-    envelope: chat
+    mode: chat
     model: echo
     steps: [reply]
-    toolMode: auto
+    toolPolicy: auto
     maxLoops: 4
-envelopes:
+modes:
   chat:
-    toolMode: auto
+    toolPolicy: auto
     tools: [echo_args]
   judge:
     model: openai
     tools: []
 ```
 
-## Optional processor
+## Child invocations
 
-The processor is the runtime. Its job is to keep the queue moving. It ships in `github.com/Syluxso/lorn/runtime`. Package `lorn` does not import it. `Open` does not start it. Config default is `processor.driver: none`.
+A child is an ordinary invocation with an optional parent. `parentId` empty means a root. `parentType` defaults to `invocation` when `parentId` is set. A child must set `mode`. It does not take the parent mode or the mode on the named invocation. The error is `lorn: child invocation needs a mode`.
 
-| `processor.driver` | What runs |
+`inheritContext` true stores a snapshot of the parent messages at submit time. The child model sees that snapshot first. The snapshot is not stored as the child's own history. `false` or omitted starts clean. The child's own `context` flag still controls the child's history.
+
+`wait` true means the parent does not continue until that child status is `completed` or `failed`. The parent then writes a step with role `invocation`. The step name is the child invocation name. The content is the child's last assistant text. `wait` false writes that same step with the child id as the content and leaves the child queued. A later claim runs it. The queue status is the only completion signal.
+
+The parent reads a `children` array from assistant text. That key is separate from `tool_calls`. Each object may set `invocation`, `input`, `mode`, `toolPolicy`, `inheritContext`, `wait`, `model`, `maxLoops`, `compression`, `compressionLimit`, and `usage`. Identity, `entityId`, and `owner` copy from the parent. Depth is not capped. The same queue runs every level. `wait` true claims that child by id. An async driver that cannot claim by id returns `lorn: async driver cannot run a child`.
+
+```sh
+lorn invocation --input '{"children":[{"input":"child-text","mode":"blind","wait":true}]}'
+```
+
+```text
+1424da3b-8631-44c5-8794-506081481a80 completed
+1 echo {"children":[{"input":"child-text","mode":"blind","wait":true}]}
+2  child-text
+```
+
+The second line has an empty model. The step role is `invocation`. Echo made the assistant text equal the children JSON, so the loop started the child during that invocation.
+
+## Optional runtime
+
+The runtime keeps the queue moving. It ships in `github.com/Syluxso/lorn/runtime`. Package `lorn` does not import it. `Open` does not start it. Config default is `runtime.driver: none`.
+
+| `runtime.driver` | What runs |
 | --- | --- |
 | `none` | Nothing. `runtime.Start` returns a runtime whose `Run` returns immediately. |
 | `poll` | Built-in `Poller`. |
@@ -283,26 +303,26 @@ The processor is the runtime. Its job is to keep the queue moving. It ships in `
 `poll` calls `ExecuteOne` in a loop until the process is interrupted.
 
 - Async driver `kafka`: `ExecuteOne` claims by consuming the topic. The loop is the consumer. After an empty fetch it waits 20ms and claims again.
-- Any other async driver, including SQLite: `ExecuteOne` claims one row. After an empty claim it sleeps for `processor.interval` (default `250ms`).
+- Any other async driver, including SQLite: `ExecuteOne` claims one row. After an empty claim it sleeps for `runtime.interval` (default `250ms`).
 
 ```yaml
-processor:
+runtime:
   driver: poll
   interval: 250ms
 ```
 
 ```sh
-go run ./cmd/lorn process --config lorn.yaml
+go run ./cmd/lorn runtime --config lorn.yaml
 ```
 
-With `driver: none` the command prints `processor off` and exits 0. With `poll` it runs until Ctrl-C. A canceled run exits 0.
+With `driver: none` the command prints `runtime off` and exits 0. With `poll` it runs until Ctrl-C. A canceled run exits 0.
 
 Library:
 
 ```go
 import "github.com/Syluxso/lorn/runtime"
 
-cfg.Processor.Driver = "poll"
+cfg.Runtime.Driver = "poll"
 proc, err := runtime.Start(ctx, cfg, nil) // nil LLM uses the config router
 err = proc.Run(ctx)                        // blocks; returns ctx.Err() on cancel
 ```
@@ -317,10 +337,10 @@ func (mine) Run(ctx context.Context) error { return nil }
 runtime.Register("mine", func(cfg lorn.Config, exec runtime.Exec) (runtime.Runtime, error) {
     return mine{}, nil // exec is lorn.Runtime.ExecuteOne; call it or ignore it
 })
-cfg.Processor.Driver = "mine"
+cfg.Runtime.Driver = "mine"
 ```
 
-`exec` claims one run. A replacement can ignore it and use its own worker. An unknown processor name returns `lorn: unknown processor "..."`.
+`exec` claims one run. A replacement can ignore it and use its own worker. An unknown runtime name returns `lorn: unknown runtime "..."`. A runtime with no exec returns `lorn: runtime has no exec`.
 
 ## CLI
 
@@ -328,30 +348,34 @@ From this repo. Errors print `error: ...` on stderr and the process exits non-ze
 
 ```sh
 go run ./cmd/lorn --version
-go run ./cmd/lorn turn --input "hello"
-go run ./cmd/lorn turn --config lorn.yaml --turn agent --model echo-override --tool-mode auto --max-loops 4 --input "hello" --trace
-go run ./cmd/lorn run --input "hello"    # same command as turn
+go run ./cmd/lorn invocation --input "hello"
+go run ./cmd/lorn invocation --config lorn.yaml --invocation agent --model echo-override --tool-policy auto --max-loops 4 --input "hello" --trace
+go run ./cmd/lorn run --input "hello"    # same submit as invocation
 go run ./cmd/lorn serve --addr :8080 --config lorn.yaml
 go run ./cmd/lorn mcp --config lorn.yaml
-go run ./cmd/lorn process --config lorn.yaml
+go run ./cmd/lorn runtime --config lorn.yaml
 ```
 
 | Flag | Commands | Default | Meaning |
 | --- | --- | --- | --- |
-| `--config` | all, including `process` | none | YAML path. Empty uses defaults. |
-| `--input` | `turn`, `run` | empty | User text. |
-| `--turn` | `turn`, `run` | `agent` | Turn name in config. |
-| `--run` | `turn`, `run` | empty | Same as `--turn`, used only when `--turn` was not set. |
-| `--model` | `turn`, `run` | empty | Model override for this turn. |
-| `--envelope` | `turn`, `run` | empty | `chat`, `judge`, `servitor`, or `blind`. |
-| `--context` | `turn`, `run` | empty | `true` or `false`. Empty keeps the envelope default. |
-| `--max-loops` | `turn`, `run` | `0` | Model-call cap when a tool mode is on. `0` keeps the config value. |
-| `--tool-mode` | `turn`, `run` | empty | `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the turn, then the envelope. |
-| `--compaction` | `turn`, `run` | empty | `none`, `window`, or a registered name. Empty keeps the turn, then config. |
-| `--compaction-limit` | `turn`, `run` | `0` | Message count that starts compaction. `0` keeps the lower value. |
-| `--usage` | `turn`, `run` | empty | `none`, `provider`, `estimate`, or a registered counter. |
-| `--entity` | `turn`, `run` | empty | Optional owner entity id. |
-| `--trace` | `turn`, `run` | false | Also print the run id. |
+| `--config` | all, including `runtime` | none | YAML path. Empty uses defaults. |
+| `--input` | `invocation`, `run` | empty | User text. |
+| `--invocation` | `invocation`, `run` | `agent` | Invocation name in config. |
+| `--run` | `invocation`, `run` | empty | Same as `--invocation`, used only when `--invocation` was not set. |
+| `--model` | `invocation`, `run` | empty | Model override for this invocation. |
+| `--mode` | `invocation`, `run` | empty | `chat`, `judge`, `servitor`, or `blind`. |
+| `--context` | `invocation`, `run` | empty | `true` or `false`. Empty keeps the mode default. |
+| `--max-loops` | `invocation`, `run` | `0` | Model-call cap when a tool policy is on. `0` keeps the config value. |
+| `--tool-policy` | `invocation`, `run` | empty | `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the invocation, then the mode. |
+| `--compression` | `invocation`, `run` | empty | `none`, `window`, or a registered name. Empty keeps the invocation, then config. |
+| `--compression-limit` | `invocation`, `run` | `0` | Message count that starts compression. `0` keeps the lower value. |
+| `--usage` | `invocation`, `run` | empty | `none`, `provider`, `estimate`, or a registered counter. |
+| `--entity` | `invocation`, `run` | empty | Optional owner entity id. |
+| `--parent` | `invocation`, `run` | empty | Parent invocation id. A child must also set `--mode`. |
+| `--parent-type` | `invocation`, `run` | empty | Defaults to `invocation` when `--parent` is set. |
+| `--inherit-context` | `invocation`, `run` | empty | `true` starts from a snapshot of the parent messages. |
+| `--wait` | `invocation`, `run` | empty | `true` runs this child before the caller continues. The parent loop reads `wait` from `children`. |
+| `--trace` | `invocation`, `run` | false | Also print the run id. |
 | `--addr` | `serve` | `:8080` | Listen address. |
 
 `lorn --version` prints:
@@ -360,25 +384,25 @@ go run ./cmd/lorn process --config lorn.yaml
 1.0.0
 ```
 
-`lorn turn --input "hello"` prints one status line, then one line per step (`seq`, model, content):
+`lorn invocation --input "hello"` prints one status line, then one line per step (`seq`, model, content):
 
 ```text
-6688f3a6-2584-414a-ba2a-ce57993bb455 completed
+ed5c03b8-7719-44d0-950c-c8373a24b222 completed
 1 echo hello
 ```
 
 `--trace` adds one line. The id matches the status line:
 
 ```text
-9e859b8a-24ae-44af-8dd7-c71d0937b344 completed
+15132647-0336-449c-8734-1a24232cf295 completed
 1 echo hello
-run 9e859b8a-24ae-44af-8dd7-c71d0937b344
+run 15132647-0336-449c-8734-1a24232cf295
 ```
 
 `--model echo-override` changes the step model:
 
 ```text
-993571ab-6d1f-4f3e-9e47-cae84fb4eeae completed
+218da699-a365-41bd-bec5-e84d537ee554 completed
 1 echo-override hello
 ```
 
@@ -394,43 +418,43 @@ run 9e859b8a-24ae-44af-8dd7-c71d0937b344
 {"status":"UP"}
 ```
 
-`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`, `maxLoops`, `toolMode`, `compaction`, `compactionLimit`, `usage`, `entityId`, `owner`. `maxLoops` `0` or omitted keeps the config value. Empty `toolMode` keeps the turn, then the envelope. Empty `compaction` and `usage` keep the turn, then config. `owner` is a string map. Empty owner fields are omitted from the turn JSON. A non-zero usage object has `input`, `output`, and `total`.
+`POST /v1/invocations` submits, drains, and returns the invocation. Body fields: `invocation` (default `agent`), `input`, `model`, `mode`, `context`, `maxLoops`, `toolPolicy`, `compression`, `compressionLimit`, `usage`, `entityId`, `owner`, `parentId`, `parentType`, `inheritContext`, `wait`. `maxLoops` `0` or omitted keeps the config value. Empty `toolPolicy` keeps the invocation, then the mode. Empty `compression` and `usage` keep the invocation, then config. `owner` is a string map. Empty owner fields are omitted from the invocation JSON. A non-zero usage object has `input`, `output`, and `total`.
 
 Request:
 
 ```json
-{"turn":"agent","input":"hello","model":""}
+{"invocation":"agent","input":"hello","model":""}
 ```
 
 `200`
 
 ```json
-{"turn":{"id":"3b2379d8-4ca6-437c-9374-43631fe7a64c","name":"agent","status":"completed","input":"hello","steps":[{"id":"3700f3ce-9466-4649-90ce-4605a33430a0","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}
+{"invocation":{"id":"919656a8-36d2-46ec-a164-05467acae08c","name":"agent","status":"completed","input":"hello","steps":[{"id":"d3ff73e4-c875-4009-8fcd-50b30a65a5cd","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}
 ```
 
-Empty identity fields are omitted. A non-empty submit model adds `"model"` on the turn object after `"input"`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant` or `tool`), `content`, `model`. A tool step uses the tool name as `name`.
+Empty identity fields are omitted. A non-empty submit model adds `"model"` on the invocation object after `"input"`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant`, `tool`, or `invocation`), `content`, `model`. A tool step uses the tool name as `name`. A child step uses role `invocation`. `parentId` and `parentType` appear only when set.
 
-`GET /v1/turns/{id}` returns the same `{"turn":...}` object. Unknown id is `404` `{"error":"sql: no rows in result set"}` on the SQLite driver.
+`GET /v1/invocations/{id}` returns the same `{"invocation":...}` object. Unknown id is `404` `{"error":"sql: no rows in result set"}` on the SQLite driver.
 
-`GET /v1/turns/{id}/trace`
+`GET /v1/invocations/{id}/trace`
 
 ```json
-{"trace":{"runId":"3b2379d8-4ca6-437c-9374-43631fe7a64c","turnId":"3b2379d8-4ca6-437c-9374-43631fe7a64c","status":"completed"}}
+{"trace":{"runId":"919656a8-36d2-46ec-a164-05467acae08c","invocationId":"919656a8-36d2-46ec-a164-05467acae08c","status":"completed"}}
 ```
 
 `error` is present on the trace only when non-empty.
 
-Unknown turn name is `400`:
+Unknown invocation name is `400`:
 
 ```json
-{"error":"lorn: unknown turn \"missing\""}
+{"error":"lorn: unknown invocation \"missing\""}
 ```
 
 A model error during drain is `502` `{"error":"..."}`.
 
 ## MCP
 
-One tool: `lorn_turn`. Protocol `2024-11-05`. Methods: `initialize`, `tools/list`, `tools/call`. Any other method, including `notifications/initialized`, returns JSON-RPC `-32601`. No resources, prompts, or sampling. `capabilities.tools` is `{}`.
+One tool: `lorn_invocation`. Protocol `2024-11-05`. Methods: `initialize`, `tools/list`, `tools/call`. Any other method, including `notifications/initialized`, returns JSON-RPC `-32601`. No resources, prompts, or sampling. `capabilities.tools` is `{}`.
 
 Stdio (`lorn mcp`) and `POST /mcp` use the same bodies. HTTP status is `200` for JSON-RPC results and for `-32601`. A bad tool payload is HTTP `400` `{"error":"..."}` with no `jsonrpc` wrapper. Submit failure is HTTP `400`. Drain failure is HTTP `502`. Auth failure on HTTP MCP is HTTP `401` `{"error":"lorn: unauthorized"}`. Stdio MCP does not send `Authorization`.
 
@@ -455,43 +479,43 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"compaction":{"type":"string"},"compactionLimit":{"type":"number"},"context":{"type":"boolean"},"entityId":{"type":"string"},"envelope":{"type":"string"},"input":{"type":"string"},"maxLoops":{"type":"number"},"model":{"type":"string"},"owner":{"type":"object"},"toolMode":{"type":"string"},"turn":{"type":"string"},"usage":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn invocation.","inputSchema":{"properties":{"compression":{"type":"string"},"compressionLimit":{"type":"number"},"context":{"type":"boolean"},"entityId":{"type":"string"},"inheritContext":{"type":"boolean"},"input":{"type":"string"},"invocation":{"type":"string"},"maxLoops":{"type":"number"},"mode":{"type":"string"},"model":{"type":"string"},"owner":{"type":"object"},"parentId":{"type":"string"},"parentType":{"type":"string"},"toolPolicy":{"type":"string"},"usage":{"type":"string"},"wait":{"type":"boolean"}},"required":["input"],"type":"object"},"name":"lorn_invocation"}]}}
 ```
 
-`input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call. `maxLoops` `0` or omitted keeps the config value. `toolMode` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the turn, then the envelope. `compaction` is `none`, `window`, or a registered name. `usage` is `none`, `provider`, `estimate`, or a registered counter. `owner` is a string map.
+`input` is required. `invocation` defaults to `agent`. `model` overrides the invocation for this call. `maxLoops` `0` or omitted keeps the config value. `toolPolicy` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the invocation, then the mode. `mode` is `chat`, `judge`, `servitor`, or `blind`. `compression` is `none`, `window`, or a registered name. `usage` is `none`, `provider`, `estimate`, or a registered counter. `owner` is a string map. `parentId`, `parentType`, `inheritContext`, and `wait` are the child fields.
 
 Request `tools/call`:
 
 ```json
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lorn_turn","arguments":{"turn":"agent","input":"hello","model":""}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lorn_invocation","arguments":{"invocation":"agent","input":"hello","model":""}}}
 ```
 
 Response. `result.content[0].text` is a JSON **string**. Parse it. It is not an object.
 
 ```json
-{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"turn\":{\"id\":\"a6f5b4f4-ca65-4704-9d61-afddd02c8e29\",\"name\":\"agent\",\"status\":\"completed\",\"input\":\"hello\",\"steps\":[{\"id\":\"9c363d25-7358-454d-bfeb-dc3dbf205b29\",\"seq\":1,\"name\":\"reply\",\"role\":\"assistant\",\"content\":\"hello\",\"model\":\"echo\"}]}}","type":"text"}]}}
+{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"invocation\":{\"id\":\"6351415e-555f-46bf-a036-d757fc98533b\",\"name\":\"agent\",\"status\":\"completed\",\"input\":\"hello\",\"steps\":[{\"id\":\"918b0fbb-ad24-4635-bad7-75a3582b6744\",\"seq\":1,\"name\":\"reply\",\"role\":\"assistant\",\"content\":\"hello\",\"model\":\"echo\"}]}}","type":"text"}]}}
 ```
 
-`envelope` and `context` are optional. Judge call:
+`mode` and `context` are optional. Judge call:
 
 ```json
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lorn_turn","arguments":{"envelope":"judge","input":"ship it"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lorn_invocation","arguments":{"mode":"judge","input":"ship it"}}}
 ```
 
 ```json
-{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"turn\":{\"id\":\"1ef619ab-a982-447f-8d75-882871b3c9a3\",\"name\":\"agent\",\"status\":\"completed\",\"input\":\"ship it\",\"envelope\":\"judge\",\"context\":false,\"steps\":[{\"id\":\"188d3058-d0fe-48e8-a203-3d367388b5f0\",\"seq\":1,\"name\":\"reply\",\"role\":\"assistant\",\"content\":\"{\\\"verdict\\\":\\\"hold\\\",\\\"reason\\\":\\\"model output is not a verdict\\\"}\",\"model\":\"echo\"}]}}","type":"text"}]}}
+{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"invocation\":{\"id\":\"3748b576-bdf2-472f-b5de-a1ee912197ee\",\"name\":\"agent\",\"status\":\"completed\",\"input\":\"ship it\",\"mode\":\"judge\",\"context\":false,\"steps\":[{\"id\":\"ab3db1e9-83ab-4715-ab76-37add730ab57\",\"seq\":1,\"name\":\"reply\",\"role\":\"assistant\",\"content\":\"{\\\"verdict\\\":\\\"hold\\\",\\\"reason\\\":\\\"model output is not a verdict\\\"}\",\"model\":\"echo\"}]}}","type":"text"}]}}
 ```
 
 Parsed judge `text`:
 
 ```json
-{"turn":{"id":"1ef619ab-a982-447f-8d75-882871b3c9a3","name":"agent","status":"completed","input":"ship it","envelope":"judge","context":false,"steps":[{"id":"188d3058-d0fe-48e8-a203-3d367388b5f0","seq":1,"name":"reply","role":"assistant","content":"{\"verdict\":\"hold\",\"reason\":\"model output is not a verdict\"}","model":"echo"}]}}
+{"invocation":{"id":"3748b576-bdf2-472f-b5de-a1ee912197ee","name":"agent","status":"completed","input":"ship it","mode":"judge","context":false,"steps":[{"id":"ab3db1e9-83ab-4715-ab76-37add730ab57","seq":1,"name":"reply","role":"assistant","content":"{\"verdict\":\"hold\",\"reason\":\"model output is not a verdict\"}","model":"echo"}]}}
 ```
 
-Parsed `text` for the default echo turn:
+Parsed `text` for the default echo invocation:
 
 ```json
-{"turn":{"id":"a6f5b4f4-ca65-4704-9d61-afddd02c8e29","name":"agent","status":"completed","input":"hello","steps":[{"id":"9c363d25-7358-454d-bfeb-dc3dbf205b29","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}
+{"invocation":{"id":"6351415e-555f-46bf-a036-d757fc98533b","name":"agent","status":"completed","input":"hello","steps":[{"id":"918b0fbb-ad24-4635-bad7-75a3582b6744","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}
 ```
 
 Unknown method:
@@ -517,13 +541,13 @@ Ids in examples are real outputs. Each call mints new UUIDs.
 ```go
 cfg, _ := lorn.LoadConfig("lorn.yaml") // "" uses defaults
 rt, _ := lorn.Open(ctx, cfg, nil)       // nil LLM uses the config router
-id, _ := rt.Submit(ctx, lorn.SubmitRequest{Turn: "agent", Input: "hello", Model: "", ToolMode: "auto", MaxLoops: 4})
+id, _ := rt.Submit(ctx, lorn.SubmitRequest{Invocation: "agent", Input: "hello", Model: "", ToolPolicy: "auto", MaxLoops: 4})
 _ = rt.Drain(ctx)
-turn, _ := rt.Get(ctx, id)   // public turn and steps
-tr, _ := rt.Trace(ctx, id)   // internal run; tr.Usage is the token roll-up when usage is on
+invocation, _ := rt.Get(ctx, id) // public invocation and steps
+tr, _ := rt.Trace(ctx, id)       // internal run; tr.Usage is the token roll-up when usage is on
 ```
 
-`lorn.RegisterCompactor` and `lorn.RegisterUsage` add strategies. Call them before the turn runs. Config `compaction.driver` and `usage.driver` select the names. `none` is the default for both.
+`lorn.RegisterCompression` and `lorn.RegisterUsage` add strategies. Call them before the invocation runs. Config `compression.driver` and `usage.driver` select the names. `none` is the default for both.
 
 `rt.Auth = lorn.TokenAuth{Token: "secret", Identity: lorn.Identity{UserID: "u1"}}` turns auth on for HTTP and HTTP MCP. Leave `Auth` nil to skip it. Empty identity is stored as null and omitted from JSON.
 

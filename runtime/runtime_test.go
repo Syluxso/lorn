@@ -11,8 +11,8 @@ import (
 
 func TestProcessorOffByDefault(t *testing.T) {
 	cfg := lorn.DefaultConfig()
-	if cfg.Processor.Driver != "none" || !Off(cfg) {
-		t.Fatalf("processor %+v", cfg.Processor)
+	if cfg.Runtime.Driver != "none" || !Off(cfg) {
+		t.Fatalf("processor %+v", cfg.Runtime)
 	}
 	rt, err := Start(context.Background(), cfg, nil)
 	if err != nil {
@@ -31,7 +31,7 @@ func TestPollerExecutesOneThenStops(t *testing.T) {
 	cfg := lorn.DefaultConfig()
 	cfg.Async.DSN = t.TempDir() + "/async.db"
 	cfg.Memory.DSN = t.TempDir() + "/memory.db"
-	cfg.Turns["agent"] = lorn.TurnSpec{Model: "echo", Steps: []string{"reply"}}
+	cfg.Invocations["agent"] = lorn.InvocationSpec{Model: "echo", Steps: []string{"reply"}}
 	core, err := lorn.Open(ctx, cfg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +77,7 @@ func TestCustomProcessorReplacesBuiltIn(t *testing.T) {
 		}), nil
 	})
 	cfg := lorn.DefaultConfig()
-	cfg.Processor.Driver = "mine"
+	cfg.Runtime.Driver = "mine"
 	cfg.Async.DSN = t.TempDir() + "/async.db"
 	cfg.Memory.DSN = t.TempDir() + "/memory.db"
 	rt, err := Start(context.Background(), cfg, nil)

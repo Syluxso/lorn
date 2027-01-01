@@ -21,7 +21,7 @@ func TestKafkaTurn(t *testing.T) {
 	cfg.Async.Brokers = strings.Join(cluster.ListenAddrs(), ",")
 	cfg.Async.Topic = "lorn.runs"
 	cfg.Async.Group = "lorn-test"
-	cfg.Turns["agent"] = TurnSpec{Model: "echo", Steps: []string{"reply"}}
+	cfg.Invocations["agent"] = InvocationSpec{Model: "echo", Steps: []string{"reply"}}
 	cfg.Steps["reply"] = StepSpec{}
 	rt, err := Open(ctx, cfg, nil)
 	if err != nil {

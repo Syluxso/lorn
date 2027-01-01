@@ -4,21 +4,21 @@ async:
 memory:
   driver: sqlite
   dsn: lorn.db
-processor:
+runtime:
   driver: none
   interval: 250ms
 maxLoops: 8
-compaction:
+compression:
   driver: none
   limit: 0
 usage:
   driver: none
   missing: ignore
   fields: [input, output, total]
-turns:
+invocations:
   agent:
     model: echo
-    toolMode: none
+    toolPolicy: none
     steps:
       - reply
 steps:

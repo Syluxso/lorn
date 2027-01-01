@@ -25,7 +25,7 @@ func TestRunAndServeAreCommands(t *testing.T) {
 	for _, c := range root.Commands() {
 		names[c.Name()] = true
 	}
-	if !names["run"] || !names["serve"] || !names["turn"] || !names["process"] {
+	if !names["run"] || !names["serve"] || !names["invocation"] || !names["runtime"] {
 		t.Fatalf("commands %v", names)
 	}
 }

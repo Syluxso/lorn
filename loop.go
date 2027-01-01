@@ -25,9 +25,9 @@ func (DefaultLoop) Run(ctx context.Context, rt *Runtime, rec RunRecord) error {
 	return rt.executeSteps(ctx, rec)
 }
 
-// resolveToolMode picks one mode. The submit value wins, then the turn, then the envelope.
+// resolveToolPolicy picks one policy. The submit value wins, then the invocation, then the mode.
 // An empty value is none.
-func resolveToolMode(req, turn, env string) (string, error) {
+func resolveToolPolicy(req, turn, env string) (string, error) {
 	raw := firstNonEmpty(req, turn, env)
 	mode := strings.ToLower(strings.TrimSpace(raw))
 	switch mode {
@@ -37,7 +37,7 @@ func resolveToolMode(req, turn, env string) (string, error) {
 		}
 		return mode, nil
 	default:
-		return "", fmt.Errorf("lorn: unknown tool mode %q", raw)
+		return "", fmt.Errorf("lorn: unknown tool policy %q", raw)
 	}
 }
 

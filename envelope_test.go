@@ -23,7 +23,7 @@ func (c *captureLLM) Complete(_ context.Context, req Completion) (CompletionResu
 func oneStepConfig(t *testing.T) Config {
 	t.Helper()
 	cfg := testConfig(t)
-	cfg.Turns["agent"] = TurnSpec{Model: "echo", Steps: []string{"reply"}}
+	cfg.Invocations["agent"] = InvocationSpec{Model: "echo", Steps: []string{"reply"}}
 	cfg.Steps["reply"] = StepSpec{}
 	return cfg
 }
@@ -68,13 +68,13 @@ func TestBlindAndContextFalseAreOneShot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "one", Envelope: "chat"}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "one", Mode: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "two", Envelope: "blind"})
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "two", Mode: "blind"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestBlindAndContextFalseAreOneShot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if turn.Envelope != "blind" || turn.Context == nil || *turn.Context {
+	if turn.Mode != "blind" || turn.Context == nil || *turn.Context {
 		t.Fatalf("turn %+v", turn)
 	}
 
@@ -109,7 +109,7 @@ func TestBlindAndContextFalseAreOneShot(t *testing.T) {
 func TestEnvelopePresetsAndModelOverride(t *testing.T) {
 	ctx := context.Background()
 	for _, name := range []string{"chat", "judge", "servitor", "blind"} {
-		if _, ok := BuiltinEnvelopes()[name]; !ok {
+		if _, ok := BuiltinModes()[name]; !ok {
 			t.Fatalf("missing %s", name)
 		}
 	}
@@ -118,7 +118,7 @@ func TestEnvelopePresetsAndModelOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "ship it", Envelope: "judge", Model: "echo-override"})
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "ship it", Mode: "judge", Model: "echo-override"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestEnvelopePresetsAndModelOverride(t *testing.T) {
 
 	llm.calls = nil
 	llm.text = "not json"
-	id, err = rt.Submit(ctx, SubmitRequest{Input: "ship it", Envelope: "judge"})
+	id, err = rt.Submit(ctx, SubmitRequest{Input: "ship it", Mode: "judge"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestServitorDoubleGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello", Envelope: "servitor"})
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello", Mode: "servitor"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestServitorDoubleGate(t *testing.T) {
 	}
 
 	raw := `{"envelope":"servitor.v1","intent":"card.claim.v1","payload":{"id":"1"}}`
-	id, err = rt.Submit(ctx, SubmitRequest{Input: raw, Envelope: "servitor", Model: "echo-live"})
+	id, err = rt.Submit(ctx, SubmitRequest{Input: raw, Mode: "servitor", Model: "echo-live"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestServitorDoubleGate(t *testing.T) {
 	}
 
 	llm.text = "free text"
-	id, err = rt.Submit(ctx, SubmitRequest{Input: raw, Envelope: "servitor"})
+	id, err = rt.Submit(ctx, SubmitRequest{Input: raw, Mode: "servitor"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,8 +217,8 @@ func TestUnknownEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.Submit(context.Background(), SubmitRequest{Input: "x", Envelope: "nope"})
-	if err == nil || !strings.Contains(err.Error(), `unknown envelope "nope"`) {
+	_, err = rt.Submit(context.Background(), SubmitRequest{Input: "x", Mode: "nope"})
+	if err == nil || !strings.Contains(err.Error(), `unknown mode "nope"`) {
 		t.Fatalf("got %v", err)
 	}
 }

@@ -13,22 +13,22 @@ type Compactor interface {
 	Compact(ctx context.Context, msgs []Message) ([]Message, error)
 }
 
-// CompactionConfig selects a strategy. Driver none is the default.
-type CompactionConfig struct {
+// CompressionConfig selects a strategy. Driver none is the default.
+type CompressionConfig struct {
 	Driver string `yaml:"driver"`
 	Limit  int    `yaml:"limit"`
 }
 
-type CompactionOpener func(limit int) Compactor
+type CompressionOpener func(limit int) Compactor
 
 var (
 	compactMu     sync.Mutex
-	compactOpener = map[string]CompactionOpener{}
+	compactOpener = map[string]CompressionOpener{}
 )
 
-// RegisterCompactor adds a strategy. Call it before the turn runs.
+// RegisterCompression adds a strategy. Call it before the turn runs.
 // A later registration replaces the same name.
-func RegisterCompactor(name string, open CompactionOpener) {
+func RegisterCompression(name string, open CompressionOpener) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" || open == nil {
 		return
@@ -38,7 +38,7 @@ func RegisterCompactor(name string, open CompactionOpener) {
 	compactOpener[name] = open
 }
 
-func lookupCompactor(name string) (CompactionOpener, bool) {
+func lookupCompression(name string) (CompressionOpener, bool) {
 	compactMu.Lock()
 	defer compactMu.Unlock()
 	open, ok := compactOpener[strings.ToLower(name)]
@@ -46,16 +46,16 @@ func lookupCompactor(name string) (CompactionOpener, bool) {
 }
 
 func init() {
-	RegisterCompactor("window", func(limit int) Compactor { return WindowCompactor{Limit: limit} })
+	RegisterCompression("window", func(limit int) Compactor { return WindowCompression{Limit: limit} })
 }
 
-// WindowCompactor keeps the last Limit messages.
-type WindowCompactor struct {
+// WindowCompression keeps the last Limit messages.
+type WindowCompression struct {
 	Limit int
 }
 
 // Compact returns the tail of msgs when the list is longer than Limit.
-func (w WindowCompactor) Compact(_ context.Context, msgs []Message) ([]Message, error) {
+func (w WindowCompression) Compact(_ context.Context, msgs []Message) ([]Message, error) {
 	if w.Limit <= 0 || len(msgs) <= w.Limit {
 		return msgs, nil
 	}
@@ -64,18 +64,18 @@ func (w WindowCompactor) Compact(_ context.Context, msgs []Message) ([]Message, 
 	return out, nil
 }
 
-func resolveCompaction(cfg *Config, spec TurnSpec, req SubmitRequest) (string, int) {
-	driver := firstNonEmpty(req.Compaction, spec.Compaction.Driver)
-	limit := req.CompactionLimit
+func resolveCompression(cfg *Config, spec InvocationSpec, req SubmitRequest) (string, int) {
+	driver := firstNonEmpty(req.Compression, spec.Compression.Driver)
+	limit := req.CompressionLimit
 	if limit == 0 {
-		limit = spec.Compaction.Limit
+		limit = spec.Compression.Limit
 	}
 	if cfg != nil {
 		if driver == "" {
-			driver = cfg.Compaction.Driver
+			driver = cfg.Compression.Driver
 		}
 		if limit == 0 {
-			limit = cfg.Compaction.Limit
+			limit = cfg.Compression.Limit
 		}
 	}
 	if strings.TrimSpace(driver) == "" {
@@ -85,13 +85,13 @@ func resolveCompaction(cfg *Config, spec TurnSpec, req SubmitRequest) (string, i
 }
 
 func (rt *Runtime) compact(ctx context.Context, rec RunRecord, msgs []Message) ([]Message, error) {
-	driver := strings.ToLower(strings.TrimSpace(rec.Compaction))
-	if driver == "" || driver == "none" || rec.CompactionLimit <= 0 || len(msgs) <= rec.CompactionLimit {
+	driver := strings.ToLower(strings.TrimSpace(rec.Compression))
+	if driver == "" || driver == "none" || rec.CompressionLimit <= 0 || len(msgs) <= rec.CompressionLimit {
 		return msgs, nil
 	}
-	open, ok := lookupCompactor(driver)
+	open, ok := lookupCompression(driver)
 	if !ok {
-		return nil, fmt.Errorf("lorn: unknown compactor %q", rec.Compaction)
+		return nil, fmt.Errorf("lorn: unknown compression %q", rec.Compression)
 	}
-	return open(rec.CompactionLimit).Compact(ctx, msgs)
+	return open(rec.CompressionLimit).Compact(ctx, msgs)
 }

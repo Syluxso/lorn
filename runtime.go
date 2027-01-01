@@ -35,7 +35,7 @@ func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 		llm = Router{cfg: rt.cfg, client: http.DefaultClient}
 	}
 	rt.llm = llm
-	rt.cfg.Envelopes = mergeEnvelopes(BuiltinEnvelopes(), rt.cfg.Envelopes)
+	rt.cfg.Modes = mergeModes(BuiltinModes(), rt.cfg.Modes)
 	return rt, nil
 }
 
@@ -81,43 +81,51 @@ func openMemory(ctx context.Context, cfg DriverConfig) (Memory, error) {
 	}
 }
 
-// SubmitRequest starts one turn.
+// SubmitRequest starts one invocation.
 type SubmitRequest struct {
-	Turn            string
-	Input           string
-	Model           string
-	Envelope        string
-	Context         *bool
-	MaxLoops        int
-	ToolMode        string
-	EntityID        string
-	Owner           map[string]string
-	Compaction      string
-	CompactionLimit int
-	Usage           string
-	Identity        Identity
+	Invocation       string
+	Input            string
+	Model            string
+	Mode             string
+	Context          *bool
+	MaxLoops         int
+	ToolPolicy       string
+	EntityID         string
+	Owner            map[string]string
+	Compression      string
+	CompressionLimit int
+	Usage            string
+	Identity         Identity
+	ParentID         string
+	ParentType       string
+	InheritContext   *bool
+	Wait             *bool
+	ParentMessages   []Message
 }
 
-// Submit enqueues a turn. It does not execute it. Call Drain to execute the queue.
-// The returned id is the turn id. The internal run uses the same id.
+// Submit enqueues an invocation. It does not execute it. Call Drain to execute the queue.
+// The returned id is the invocation id. The internal run uses the same id.
 func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error) {
-	name := req.Turn
+	name := req.Invocation
 	if name == "" {
 		name = "agent"
 	}
-	spec, ok := rt.cfg.Turns[name]
+	if req.ParentID != "" && strings.TrimSpace(req.ParentType) == "" {
+		req.ParentType = "invocation"
+	}
+	spec, ok := rt.cfg.Invocations[name]
 	if !ok {
-		return "", fmt.Errorf("lorn: unknown turn %q", name)
+		return "", fmt.Errorf("lorn: unknown invocation %q", name)
 	}
-	envelope, withContext, err := rt.envelopeAndContext(spec, req)
+	envelope, withContext, err := rt.modeAndContext(spec, req)
 	if err != nil {
 		return "", err
 	}
-	env, err := rt.liveEnvelope(envelope)
+	env, err := rt.liveMode(envelope)
 	if err != nil {
 		return "", err
 	}
-	toolMode, err := resolveToolMode(req.ToolMode, spec.ToolMode, env.ToolMode)
+	toolPolicy, err := resolveToolPolicy(req.ToolPolicy, spec.ToolPolicy, env.ToolPolicy)
 	if err != nil {
 		return "", err
 	}
@@ -125,24 +133,38 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	if maxLoops == 0 {
 		maxLoops = spec.MaxLoops
 	}
-	compaction, compactionLimit := resolveCompaction(rt.cfg, spec, req)
+	compression, compressionLimit := resolveCompression(rt.cfg, spec, req)
+	var inherited []Message
+	if req.InheritContext != nil && *req.InheritContext {
+		inherited = append([]Message(nil), req.ParentMessages...)
+		if inherited == nil && req.ParentID != "" {
+			var err error
+			inherited, err = rt.parentSnapshot(ctx, req.ParentID)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
 	rec := RunRecord{
-		ID:              uuid.NewString(),
-		Turn:            name,
-		Input:           req.Input,
-		Model:           req.Model,
-		Envelope:        envelope,
-		Context:         boolPtr(withContext),
-		MaxLoops:        maxLoops,
-		ToolMode:        toolMode,
-		EntityID:        req.EntityID,
-		Owner:           req.Owner,
-		Compaction:      compaction,
-		CompactionLimit: compactionLimit,
-		UsageDriver:     resolveUsageDriver(rt.cfg, spec, req),
-		OrganizationID:  req.Identity.OrganizationID,
-		TenantID:        req.Identity.TenantID,
-		UserID:          req.Identity.UserID,
+		ID:               uuid.NewString(),
+		Invocation:       name,
+		Input:            req.Input,
+		Model:            req.Model,
+		Mode:             envelope,
+		Context:          boolPtr(withContext),
+		MaxLoops:         maxLoops,
+		ToolPolicy:       toolPolicy,
+		EntityID:         req.EntityID,
+		Owner:            req.Owner,
+		Compression:      compression,
+		CompressionLimit: compressionLimit,
+		UsageDriver:      resolveUsageDriver(rt.cfg, spec, req),
+		OrganizationID:   req.Identity.OrganizationID,
+		TenantID:         req.Identity.TenantID,
+		UserID:           req.Identity.UserID,
+		ParentID:         req.ParentID,
+		ParentType:       req.ParentType,
+		Inherited:        inherited,
 	}
 	if err := rt.async.Enqueue(ctx, rec); err != nil {
 		return "", err
@@ -179,15 +201,15 @@ func (rt *Runtime) Drain(ctx context.Context) error {
 	}
 }
 
-// Get loads a turn and its steps. It does not return the internal run.
-func (rt *Runtime) Get(ctx context.Context, id string) (Turn, error) {
+// Get loads an invocation and its steps. It does not return the internal run.
+func (rt *Runtime) Get(ctx context.Context, id string) (Invocation, error) {
 	rec, err := rt.async.Get(ctx, id)
 	if err != nil {
-		return Turn{}, err
+		return Invocation{}, err
 	}
 	stored, err := rt.mem.Steps(ctx, id)
 	if err != nil {
-		return Turn{}, err
+		return Invocation{}, err
 	}
 	steps := make([]Step, 0, len(stored))
 	var used Usage
@@ -195,19 +217,20 @@ func (rt *Runtime) Get(ctx context.Context, id string) (Turn, error) {
 		steps = append(steps, Step{
 			ID: s.ID, Seq: s.Seq, Name: s.Name, Role: s.Role, Content: s.Content, Model: s.Model,
 			UserID: s.UserID, EntityID: s.EntityID, Owner: s.Owner, Usage: s.Usage,
+			ParentID: rec.ParentID, ParentType: rec.ParentType,
 		})
 		used = addUsage(used, s.Usage)
 	}
 	if used.empty() {
 		used = rec.Usage
 	}
-	return Turn{
+	return Invocation{
 		ID:             rec.ID,
-		Name:           rec.Turn,
+		Name:           rec.Invocation,
 		Status:         rec.Status,
 		Input:          rec.Input,
 		Model:          rec.Model,
-		Envelope:       rec.Envelope,
+		Mode:           rec.Mode,
 		Context:        publicContext(rec.Context),
 		OrganizationID: rec.OrganizationID,
 		TenantID:       rec.TenantID,
@@ -215,6 +238,8 @@ func (rt *Runtime) Get(ctx context.Context, id string) (Turn, error) {
 		EntityID:       rec.EntityID,
 		Owner:          rec.Owner,
 		Usage:          used,
+		ParentID:       rec.ParentID,
+		ParentType:     rec.ParentType,
 		Steps:          steps,
 	}, nil
 }
@@ -226,13 +251,13 @@ func publicContext(v *bool) *bool {
 	return v
 }
 
-// Trace loads the internal run for a turn.
+// Trace loads the internal run for an invocation.
 func (rt *Runtime) Trace(ctx context.Context, id string) (Trace, error) {
 	rec, err := rt.async.Get(ctx, id)
 	if err != nil {
 		return Trace{}, err
 	}
-	return Trace{RunID: rec.ID, TurnID: rec.ID, Status: rec.Status, Error: rec.Error, Usage: rec.Usage}, nil
+	return Trace{RunID: rec.ID, InvocationID: rec.ID, Status: rec.Status, Error: rec.Error, Usage: rec.Usage}, nil
 }
 
 // OwnerQuery selects runs by optional owner fields. Empty fields do not filter.
@@ -243,8 +268,8 @@ type OwnerQuery struct {
 	Owner    map[string]string
 }
 
-// Find returns turns whose stored owner matches the query.
-func (rt *Runtime) Find(ctx context.Context, q OwnerQuery) ([]Turn, error) {
+// Find returns invocations whose stored owner matches the query.
+func (rt *Runtime) Find(ctx context.Context, q OwnerQuery) ([]Invocation, error) {
 	type finder interface {
 		Find(context.Context, OwnerQuery) ([]RunRecord, error)
 	}
@@ -256,7 +281,7 @@ func (rt *Runtime) Find(ctx context.Context, q OwnerQuery) ([]Turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Turn, 0, len(recs))
+	out := make([]Invocation, 0, len(recs))
 	for _, rec := range recs {
 		turn, err := rt.Get(ctx, rec.ID)
 		if err != nil {
@@ -284,8 +309,8 @@ func (rt *Runtime) Finish(ctx context.Context, id, status, errText string) error
 // executeSteps is the default single-pass (or limited multi-pass) implementation.
 // Called by DefaultLoop. Custom loops may call it or ignore it.
 func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
-	spec := rt.cfg.Turns[rec.Turn]
-	env, err := rt.liveEnvelope(rec.Envelope)
+	spec := rt.cfg.Invocations[rec.Invocation]
+	env, err := rt.liveMode(rec.Mode)
 	if err != nil {
 		return err
 	}
@@ -298,9 +323,12 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	if env.System != "" {
 		messages = append(messages, Message{Role: "system", Content: env.System})
 	}
+	if len(rec.Inherited) > 0 {
+		messages = append(messages, rec.Inherited...)
+	}
 	if withContext {
 		if store, ok := rt.mem.(ContextStore); ok {
-			prior, err := store.Prior(ctx, rec.TenantID, rec.Turn, rec.ID)
+			prior, err := store.Prior(ctx, rec.TenantID, rec.Invocation, rec.ID)
 			if err != nil {
 				return err
 			}
@@ -332,10 +360,10 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 		}
 		model := firstNonEmpty(rec.Model, step.Model, spec.Model, env.Model, "echo")
 		var defs []ToolDef
-		if i == len(names)-1 && rec.ToolMode != "" && rec.ToolMode != "none" {
+		if i == len(names)-1 && rec.ToolPolicy != "" && rec.ToolPolicy != "none" {
 			defs = visibleTools(env.Tools)
-			if len(defs) == 0 && rec.ToolMode == "required" {
-				return fmt.Errorf("lorn: tool mode required needs a tool")
+			if len(defs) == 0 && rec.ToolPolicy == "required" {
+				return fmt.Errorf("lorn: tool policy required needs a tool")
 			}
 		}
 		call := Completion{Model: model, Messages: callMessages, Tools: defs}
@@ -352,21 +380,25 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 			remembered = append(remembered, Message{Role: "assistant", Content: text})
 		}
 		used, err := rt.recordStep(ctx, rec, StepRecord{
-			ID: uuid.NewString(), TurnID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
+			ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
 		}, call, out, true)
 		if err != nil {
 			return err
 		}
 		roll = addUsage(roll, used)
 		seq++
+		seq, err = rt.spawnChildren(ctx, rec, text, messages, seq)
+		if err != nil {
+			return err
+		}
 		if len(defs) > 0 {
 			calls := parseToolCalls(text)
 			loops := 1
-			if rec.ToolMode == "required" && len(calls) == 0 {
-				return fmt.Errorf("lorn: tool mode required got no tool call")
+			if rec.ToolPolicy == "required" && len(calls) == 0 {
+				return fmt.Errorf("lorn: tool policy required got no tool call")
 			}
 			for len(calls) > 0 && loops < maxLoops {
-				for _, res := range callTools(ctx, calls, env.Tools, rec.ToolMode) {
+				for _, res := range callTools(ctx, calls, env.Tools, rec.ToolPolicy) {
 					content := toolResultText(res)
 					msg := Message{Role: "tool", Content: content}
 					messages = append(messages, msg)
@@ -374,7 +406,7 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 						remembered = append(remembered, msg)
 					}
 					if _, err := rt.recordStep(ctx, rec, StepRecord{
-						ID: uuid.NewString(), TurnID: rec.ID, Seq: seq, Name: res.Name, Role: "tool", Content: content, Model: model,
+						ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: res.Name, Role: "tool", Content: content, Model: model,
 					}, Completion{}, CompletionResult{}, false); err != nil {
 						return err
 					}
@@ -394,13 +426,17 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 					remembered = append(remembered, Message{Role: "assistant", Content: text})
 				}
 				used, err = rt.recordStep(ctx, rec, StepRecord{
-					ID: uuid.NewString(), TurnID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
+					ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
 				}, call, out, true)
 				if err != nil {
 					return err
 				}
 				roll = addUsage(roll, used)
 				seq++
+				seq, err = rt.spawnChildren(ctx, rec, text, messages, seq)
+				if err != nil {
+					return err
+				}
 				loops++
 				calls = parseToolCalls(text)
 			}
@@ -408,7 +444,7 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	}
 	if withContext {
 		if store, ok := rt.mem.(ContextStore); ok {
-			if err := store.Remember(ctx, rec.TenantID, rec.Turn, rec.ID, remembered); err != nil {
+			if err := store.Remember(ctx, rec.TenantID, rec.Invocation, rec.ID, remembered); err != nil {
 				return err
 			}
 		}
@@ -430,6 +466,8 @@ func (rt *Runtime) recordStep(ctx context.Context, rec RunRecord, step StepRecor
 	step.UserID = rec.UserID
 	step.EntityID = rec.EntityID
 	step.Owner = rec.Owner
+	step.ParentID = rec.ParentID
+	step.ParentType = rec.ParentType
 	if err := rt.mem.AppendStep(ctx, step); err != nil {
 		return Usage{}, err
 	}
@@ -452,7 +490,7 @@ func saveRunUsage(ctx context.Context, async Async, id string, usage Usage) erro
 
 func (rt *Runtime) finishShaped(ctx context.Context, rec RunRecord, name, model, text string, _ []Message) error {
 	if _, err := rt.recordStep(ctx, rec, StepRecord{
-		ID: uuid.NewString(), TurnID: rec.ID, Seq: 1, Name: name, Role: "assistant", Content: text, Model: model,
+		ID: uuid.NewString(), InvocationID: rec.ID, Seq: 1, Name: name, Role: "assistant", Content: text, Model: model,
 	}, Completion{}, CompletionResult{}, false); err != nil {
 		return err
 	}

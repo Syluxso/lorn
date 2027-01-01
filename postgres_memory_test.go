@@ -50,7 +50,7 @@ func TestPostgresMemoryDriver(t *testing.T) {
 	defer mem.Close()
 	turnID := uuid.NewString()
 	step := StepRecord{
-		ID: uuid.NewString(), TurnID: turnID, Seq: 1, Name: "reply",
+		ID: uuid.NewString(), InvocationID: turnID, Seq: 1, Name: "reply",
 		Role: "assistant", Content: "stored", Model: "echo",
 	}
 	if err := mem.AppendStep(ctx, step); err != nil {

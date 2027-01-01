@@ -8,84 +8,93 @@ import (
 // ErrEmpty means the async queue has no queued run.
 var ErrEmpty = errors.New("lorn: no queued run")
 
-// RunRecord is the internal execution of one turn.
-// In this draft the run id and the turn id are the same value.
+// RunRecord is the internal execution of one invocation.
+// In this draft the run id and the invocation id are the same value.
 type RunRecord struct {
-	ID              string
-	Turn            string
-	Status          string
-	Input           string
-	Model           string
-	OrganizationID  string
-	TenantID        string
-	UserID          string
-	Error           string
-	Envelope        string
-	Context         *bool
-	MaxLoops        int
-	ToolMode        string
-	EntityID        string
-	Owner           map[string]string
-	Compaction      string
-	CompactionLimit int
-	UsageDriver     string
-	Usage           Usage
+	ID               string
+	Invocation       string
+	Status           string
+	Input            string
+	Model            string
+	OrganizationID   string
+	TenantID         string
+	UserID           string
+	Error            string
+	Mode             string
+	Context          *bool
+	MaxLoops         int
+	ToolPolicy       string
+	EntityID         string
+	Owner            map[string]string
+	Compression      string
+	CompressionLimit int
+	UsageDriver      string
+	Usage            Usage
+	ParentID         string
+	ParentType       string
+	Inherited        []Message
 }
 
-// StepRecord is one stored model call inside a turn.
+// StepRecord is one stored model call inside an invocation.
 type StepRecord struct {
-	ID       string
-	TurnID   string
-	Seq      int
-	Name     string
-	Role     string
-	Content  string
-	Model    string
-	UserID   string
-	EntityID string
-	Owner    map[string]string
-	Usage    Usage
+	ID           string
+	InvocationID string
+	Seq          int
+	Name         string
+	Role         string
+	Content      string
+	Model        string
+	UserID       string
+	EntityID     string
+	Owner        map[string]string
+	Usage        Usage
+	ParentID     string
+	ParentType   string
 }
 
-// Turn is the public view of a submitted turn and its steps.
-type Turn struct {
+// Invocation is the public view of one submitted invocation and its steps.
+type Invocation struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
 	Status         string            `json:"status"`
 	Input          string            `json:"input"`
 	Model          string            `json:"model,omitempty"`
-	Envelope       string            `json:"envelope,omitempty"`
+	Mode           string            `json:"mode,omitempty"`
 	Context        *bool             `json:"context,omitempty"`
 	OrganizationID string            `json:"organizationId,omitempty"`
 	TenantID       string            `json:"tenantId,omitempty"`
 	UserID         string            `json:"userId,omitempty"`
 	EntityID       string            `json:"entityId,omitempty"`
 	Owner          map[string]string `json:"owner,omitempty"`
-	Usage          Usage             `json:"usage,omitempty"`
+	Usage          Usage             `json:"usage,omitzero"`
+	ParentID       string            `json:"parentId,omitempty"`
+	ParentType     string            `json:"parentType,omitempty"`
 	Steps          []Step            `json:"steps"`
 }
 
-// Step is one model call inside a turn.
+// Step is one model call inside an invocation.
 type Step struct {
-	ID       string            `json:"id"`
-	Seq      int               `json:"seq"`
-	Name     string            `json:"name"`
-	Role     string            `json:"role"`
-	Content  string            `json:"content"`
-	Model    string            `json:"model"`
-	UserID   string            `json:"userId,omitempty"`
-	EntityID string            `json:"entityId,omitempty"`
-	Owner    map[string]string `json:"owner,omitempty"`
-	Usage    Usage             `json:"usage,omitempty"`
+	ID         string            `json:"id"`
+	Seq        int               `json:"seq"`
+	Name       string            `json:"name"`
+	Role       string            `json:"role"`
+	Content    string            `json:"content"`
+	Model      string            `json:"model"`
+	UserID     string            `json:"userId,omitempty"`
+	EntityID   string            `json:"entityId,omitempty"`
+	Owner      map[string]string `json:"owner,omitempty"`
+	Usage      Usage             `json:"usage,omitzero"`
+	ParentID   string            `json:"parentId,omitempty"`
+	ParentType string            `json:"parentType,omitempty"`
 }
 
-// Trace is the internal run for a turn. Callers ask for it on purpose.
+// Trace is the internal run for an invocation. Callers ask for it on purpose.
 type Trace struct {
-	RunID  string `json:"runId"`
-	TurnID string `json:"turnId"`
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
-	Usage  Usage  `json:"usage,omitempty"`
+	RunID        string `json:"runId"`
+	InvocationID string `json:"invocationId"`
+	Status       string `json:"status"`
+	Error        string `json:"error,omitempty"`
+	Usage        Usage  `json:"usage,omitzero"`
 }
 
 // Async moves runs between queued, running, and a terminal status.

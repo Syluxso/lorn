@@ -17,7 +17,7 @@ func TestAuthCanStayOffOrPlugIn(t *testing.T) {
 	}
 	api := httptest.NewServer(Handler(rt))
 	defer api.Close()
-	res, err := http.Post(api.URL+"/v1/turns", "application/json", strings.NewReader(`{"input":"open"}`))
+	res, err := http.Post(api.URL+"/v1/invocations", "application/json", strings.NewReader(`{"input":"open"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestAuthCanStayOffOrPlugIn(t *testing.T) {
 	}
 
 	rt.Auth = TokenAuth{Token: "secret", Identity: Identity{TenantID: "t1", UserID: "u1"}}
-	req, _ := http.NewRequest(http.MethodPost, api.URL+"/v1/turns", strings.NewReader(`{"input":"closed"}`))
+	req, _ := http.NewRequest(http.MethodPost, api.URL+"/v1/invocations", strings.NewReader(`{"input":"closed"}`))
 	req.Header.Set("Content-Type", "application/json")
 	res, err = http.DefaultClient.Do(req)
 	if err != nil {
@@ -38,7 +38,7 @@ func TestAuthCanStayOffOrPlugIn(t *testing.T) {
 		t.Fatalf("missing token status %d", res.StatusCode)
 	}
 
-	req, _ = http.NewRequest(http.MethodPost, api.URL+"/v1/turns", bytes.NewReader([]byte(`{"input":"closed"}`)))
+	req, _ = http.NewRequest(http.MethodPost, api.URL+"/v1/invocations", bytes.NewReader([]byte(`{"input":"closed"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer secret")
 	res, err = http.DefaultClient.Do(req)
@@ -61,7 +61,7 @@ func TestStdioMCP(t *testing.T) {
 	if err := ServeStdio(context.Background(), rt, in, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "lorn_turn") {
+	if !strings.Contains(out.String(), "lorn_invocation") {
 		t.Fatalf("stdio %s", out.String())
 	}
 }

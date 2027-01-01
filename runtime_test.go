@@ -16,7 +16,7 @@ func testConfig(t *testing.T) Config {
 	cfg := DefaultConfig()
 	cfg.Async.DSN = filepath.Join(dir, "async.db")
 	cfg.Memory.DSN = filepath.Join(dir, "memory.db")
-	cfg.Turns["agent"] = TurnSpec{Model: "echo", Steps: []string{"draft", "review"}}
+	cfg.Invocations["agent"] = InvocationSpec{Model: "echo", Steps: []string{"draft", "review"}}
 	cfg.Steps["draft"] = StepSpec{Model: "echo-draft"}
 	cfg.Steps["review"] = StepSpec{Model: "echo-review"}
 	return cfg
@@ -54,7 +54,7 @@ func TestSQLiteTurnAndLiveRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if trace.RunID != id || trace.TurnID != id || trace.Status != "completed" {
+	if trace.RunID != id || trace.InvocationID != id || trace.Status != "completed" {
 		t.Fatalf("trace %+v", trace)
 	}
 
@@ -80,13 +80,13 @@ func TestSQLiteTurnAndLiveRouting(t *testing.T) {
 func TestTurnNameChoosesModel(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
-	cfg.Turns["reviewer"] = TurnSpec{Model: "echo-reviewer", Steps: []string{"reply"}}
+	cfg.Invocations["reviewer"] = InvocationSpec{Model: "echo-reviewer", Steps: []string{"reply"}}
 	cfg.Steps["reply"] = StepSpec{}
 	rt, err := Open(ctx, cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Turn: "reviewer", Input: "look"})
+	id, err := rt.Submit(ctx, SubmitRequest{Invocation: "reviewer", Input: "look"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestTurnNameChoosesModel(t *testing.T) {
 func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
-	cfg.Turns["agent"] = TurnSpec{Model: "echo-turn", Steps: []string{"reply"}}
+	cfg.Invocations["agent"] = InvocationSpec{Model: "echo-turn", Steps: []string{"reply"}}
 	cfg.Steps["reply"] = StepSpec{Model: "echo-step"}
 	rt, err := Open(ctx, cfg, nil)
 	if err != nil {
@@ -145,9 +145,9 @@ func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
 	reply := rt.Config().Steps["reply"]
 	reply.Model = ""
 	rt.Config().Steps["reply"] = reply
-	agent := rt.Config().Turns["agent"]
+	agent := rt.Config().Invocations["agent"]
 	agent.Model = ""
-	rt.Config().Turns["agent"] = agent
+	rt.Config().Invocations["agent"] = agent
 	id, err = rt.Submit(ctx, SubmitRequest{Input: "plain"})
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +182,7 @@ func TestAPIAndMCPShareTheLoop(t *testing.T) {
 	}
 	api := httptest.NewServer(Handler(rt))
 	defer api.Close()
-	res, err := http.Post(api.URL+"/v1/turns", "application/json", strings.NewReader(`{"input":"from-api"}`))
+	res, err := http.Post(api.URL+"/v1/invocations", "application/json", strings.NewReader(`{"input":"from-api"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,12 +191,12 @@ func TestAPIAndMCPShareTheLoop(t *testing.T) {
 		t.Fatalf("api status %d", res.StatusCode)
 	}
 	var body struct {
-		Turn Turn `json:"turn"`
+		Invocation Invocation `json:"invocation"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	traceRes, err := http.Get(api.URL + "/v1/turns/" + body.Turn.ID + "/trace")
+	traceRes, err := http.Get(api.URL + "/v1/invocations/" + body.Invocation.ID + "/trace")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestAPIAndMCPShareTheLoop(t *testing.T) {
 
 	mcp := httptest.NewServer(MCPHandler(rt))
 	defer mcp.Close()
-	res, err = http.Post(mcp.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lorn_turn","arguments":{"input":"from-mcp"}}}`))
+	res, err = http.Post(mcp.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lorn_invocation","arguments":{"input":"from-mcp"}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

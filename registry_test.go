@@ -71,7 +71,7 @@ func (m *memStore) Steps(_ context.Context, turnID string) ([]StepRecord, error)
 	defer m.mu.Unlock()
 	var out []StepRecord
 	for _, step := range m.steps {
-		if step.TurnID == turnID {
+		if step.InvocationID == turnID {
 			out = append(out, step)
 		}
 	}

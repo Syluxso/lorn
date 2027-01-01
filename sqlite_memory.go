@@ -70,7 +70,7 @@ func (m *SQLiteMemory) AppendStep(ctx context.Context, step StepRecord) error {
 	_, err := m.db.ExecContext(ctx, `
 INSERT INTO steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		step.ID, step.TurnID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total)
+		step.ID, step.InvocationID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total)
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite step: %w", err)
 	}
@@ -90,7 +90,7 @@ FROM steps WHERE turn_id = ? ORDER BY seq`, turnID)
 	for rows.Next() {
 		var s StepRecord
 		var owner string
-		if err := rows.Scan(&s.ID, &s.TurnID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total); err != nil {
+		if err := rows.Scan(&s.ID, &s.InvocationID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total); err != nil {
 			return nil, err
 		}
 		s.Owner = decodeOwner(owner)
@@ -120,11 +120,11 @@ CREATE TABLE IF NOT EXISTS context_msgs (
 
 // Prior returns earlier messages for the same turn name and tenant.
 // An empty tenant is the single local scope.
-func (m *SQLiteMemory) Prior(ctx context.Context, tenant, turnName, exceptTurnID string) ([]Message, error) {
+func (m *SQLiteMemory) Prior(ctx context.Context, tenant, turnName, exceptInvocationID string) ([]Message, error) {
 	rows, err := m.db.QueryContext(ctx, `
 SELECT role, content FROM context_msgs
 WHERE turn_name = ? AND turn_id != ? AND tenant = ?
-ORDER BY id`, turnName, exceptTurnID, tenant)
+ORDER BY id`, turnName, exceptInvocationID, tenant)
 	if err != nil {
 		return nil, err
 	}

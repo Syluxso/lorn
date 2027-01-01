@@ -60,7 +60,7 @@ func TestToolLoopCallsRegisteredTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "auto", MaxLoops: 2})
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "auto", MaxLoops: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,12 +151,12 @@ func TestEnvelopeToolAllowList(t *testing.T) {
 	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"nope","arguments":{}}]}`, "done"}}
 	cfg := oneStepConfig(t)
 	cfg.MaxLoops = 2
-	cfg.Envelopes["chat"] = Envelope{Context: boolPtr(false), Output: "text", Tools: []string{"add-deny"}, ToolMode: "auto"}
+	cfg.Modes["chat"] = Mode{Context: boolPtr(false), Output: "text", Tools: []string{"add-deny"}, ToolPolicy: "auto"}
 	rt, err := Open(ctx, cfg, llm)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Envelope: "chat", MaxLoops: 2})
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Mode: "chat", MaxLoops: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,18 +211,18 @@ func (stopLoop) Run(ctx context.Context, rt *Runtime, rec RunRecord) error {
 	return rt.Finish(ctx, rec.ID, "completed", "")
 }
 
-func TestSubmitToolModeWins(t *testing.T) {
+func TestSubmitToolPolicyWins(t *testing.T) {
 	ctx := context.Background()
 	tool := registerCountTool(t, "add-mode")
 	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"add-mode","arguments":{}}]}`, "done"}}
 	cfg := oneStepConfig(t)
-	cfg.Turns["agent"] = TurnSpec{Model: "echo", Steps: []string{"reply"}, ToolMode: "none"}
-	cfg.Envelopes["chat"] = Envelope{Context: boolPtr(false), Output: "text", ToolMode: "auto"}
+	cfg.Invocations["agent"] = InvocationSpec{Model: "echo", Steps: []string{"reply"}, ToolPolicy: "none"}
+	cfg.Modes["chat"] = Mode{Context: boolPtr(false), Output: "text", ToolPolicy: "auto"}
 	rt, err := Open(ctx, cfg, llm)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Envelope: "chat", ToolMode: "auto", MaxLoops: 2}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Mode: "chat", ToolPolicy: "auto", MaxLoops: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
@@ -233,18 +233,18 @@ func TestSubmitToolModeWins(t *testing.T) {
 	}
 }
 
-func TestTurnToolModeBeatsEnvelope(t *testing.T) {
+func TestTurnToolPolicyBeatsEnvelope(t *testing.T) {
 	ctx := context.Background()
 	tool := registerCountTool(t, "add-turn")
 	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"add-turn","arguments":{}}]}`}}
 	cfg := oneStepConfig(t)
-	cfg.Turns["agent"] = TurnSpec{Model: "echo", Steps: []string{"reply"}, ToolMode: "none"}
-	cfg.Envelopes["chat"] = Envelope{Context: boolPtr(false), Output: "text", ToolMode: "auto"}
+	cfg.Invocations["agent"] = InvocationSpec{Model: "echo", Steps: []string{"reply"}, ToolPolicy: "none"}
+	cfg.Modes["chat"] = Mode{Context: boolPtr(false), Output: "text", ToolPolicy: "auto"}
 	rt, err := Open(ctx, cfg, llm)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Envelope: "chat"}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Mode: "chat"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
@@ -255,19 +255,19 @@ func TestTurnToolModeBeatsEnvelope(t *testing.T) {
 	}
 }
 
-func TestUnknownToolMode(t *testing.T) {
+func TestUnknownToolPolicy(t *testing.T) {
 	ctx := context.Background()
 	rt, err := Open(ctx, oneStepConfig(t), &scriptLLM{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "sideways"})
-	if err == nil || !strings.Contains(err.Error(), `unknown tool mode "sideways"`) {
+	_, err = rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "sideways"})
+	if err == nil || !strings.Contains(err.Error(), `unknown tool policy "sideways"`) {
 		t.Fatal(err)
 	}
 }
 
-func TestRequiredToolMode(t *testing.T) {
+func TestRequiredToolPolicy(t *testing.T) {
 	ctx := context.Background()
 	tool := registerCountTool(t, "add-req")
 	llm := &scriptLLM{texts: []string{"plain"}}
@@ -275,7 +275,7 @@ func TestRequiredToolMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "required"})
+	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "required"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestRequiredToolMode(t *testing.T) {
 
 	bare := &scriptLLM{texts: []string{"plain"}}
 	rt.llm = bare
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "required"}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "required"}); err != nil {
 		t.Fatal(err)
 	}
 	UnregisterTool("add-req")
@@ -318,7 +318,7 @@ func TestSequentialAndParallelModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "sequential", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "sequential", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
@@ -341,7 +341,7 @@ func TestSequentialAndParallelModes(t *testing.T) {
 	parTool := registerCountTool(t, "add-many")
 	parLLM := &scriptLLM{texts: []string{payload, "done"}}
 	rt.llm = parLLM
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "parallel", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "parallel", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {
@@ -369,7 +369,7 @@ func TestMaxLoopsCapsToolFollowUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolMode: "auto", MaxLoops: 1}); err != nil {
+	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "auto", MaxLoops: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Drain(ctx); err != nil {

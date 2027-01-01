@@ -43,7 +43,7 @@ func TestRenamesOldRunColumn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Turn != "agent" {
-		t.Fatalf("turn %q", rec.Turn)
+	if rec.Invocation != "agent" {
+		t.Fatalf("turn %q", rec.Invocation)
 	}
 }

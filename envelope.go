@@ -12,20 +12,20 @@ const (
 	servitorSystem = `Reply with JSON only. Use {"tool_calls":[{"name":"...","arguments":{}}]} or {"rejected":true,"reason":"..."}. No other text.`
 )
 
-// Envelope is a named preset for one turn. It fills defaults. It does not add a second loop.
-type Envelope struct {
-	Context  *bool    `yaml:"context" json:"context,omitempty"`
-	System   string   `yaml:"system" json:"system,omitempty"`
-	Tools    []string `yaml:"tools" json:"tools,omitempty"`
-	Output   string   `yaml:"output" json:"output,omitempty"`
-	Model    string   `yaml:"model" json:"model,omitempty"`
-	ToolMode string   `yaml:"toolMode" json:"toolMode,omitempty"`
+// Mode is a named preset for one invocation. It fills defaults. It does not add a second loop.
+type Mode struct {
+	Context    *bool    `yaml:"context" json:"context,omitempty"`
+	System     string   `yaml:"system" json:"system,omitempty"`
+	Tools      []string `yaml:"tools" json:"tools,omitempty"`
+	Output     string   `yaml:"output" json:"output,omitempty"`
+	Model      string   `yaml:"model" json:"model,omitempty"`
+	ToolPolicy string   `yaml:"toolPolicy" json:"toolPolicy,omitempty"`
 }
 
-// BuiltinEnvelopes returns Chat, Judge, Servitor, and Blind.
+// BuiltinModes returns Chat, Judge, Servitor, and Blind.
 // Chat keeps context. Judge returns a verdict. Servitor is the double gate. Blind is one shot.
-func BuiltinEnvelopes() map[string]Envelope {
-	return map[string]Envelope{
+func BuiltinModes() map[string]Mode {
+	return map[string]Mode{
 		"chat":     {Context: boolPtr(true), Output: "text", Model: "echo"},
 		"judge":    {Context: boolPtr(false), System: judgeSystem, Output: "verdict", Model: "echo"},
 		"servitor": {Context: boolPtr(false), System: servitorSystem, Output: "tool_calls", Model: "echo"},
@@ -35,8 +35,8 @@ func BuiltinEnvelopes() map[string]Envelope {
 
 func boolPtr(v bool) *bool { return &v }
 
-func mergeEnvelopes(base, over map[string]Envelope) map[string]Envelope {
-	out := map[string]Envelope{}
+func mergeModes(base, over map[string]Mode) map[string]Mode {
+	out := map[string]Mode{}
 	for name, env := range base {
 		out[name] = env
 	}
@@ -52,12 +52,12 @@ func mergeEnvelopes(base, over map[string]Envelope) map[string]Envelope {
 			out[name] = env
 			continue
 		}
-		out[name] = mergeEnvelope(prev, env)
+		out[name] = mergeMode(prev, env)
 	}
 	return out
 }
 
-func mergeEnvelope(base, over Envelope) Envelope {
+func mergeMode(base, over Mode) Mode {
 	if over.Context != nil {
 		base.Context = over.Context
 	}
@@ -67,8 +67,8 @@ func mergeEnvelope(base, over Envelope) Envelope {
 	if over.Tools != nil {
 		base.Tools = over.Tools
 	}
-	if over.ToolMode != "" {
-		base.ToolMode = over.ToolMode
+	if over.ToolPolicy != "" {
+		base.ToolPolicy = over.ToolPolicy
 	}
 	if over.Output != "" {
 		base.Output = over.Output
@@ -81,18 +81,23 @@ func mergeEnvelope(base, over Envelope) Envelope {
 
 // ContextStore keeps prior messages for turns with context enabled.
 type ContextStore interface {
-	Prior(ctx context.Context, tenant, turnName, exceptTurnID string) ([]Message, error)
+	Prior(ctx context.Context, tenant, turnName, exceptInvocationID string) ([]Message, error)
 	Remember(ctx context.Context, tenant, turnName, turnID string, msgs []Message) error
 }
 
-func (rt *Runtime) envelopeAndContext(spec TurnSpec, req SubmitRequest) (string, bool, error) {
-	name := firstNonEmpty(req.Envelope, spec.Envelope)
-	var env Envelope
+func (rt *Runtime) modeAndContext(spec InvocationSpec, req SubmitRequest) (string, bool, error) {
+	name := req.Mode
+	if req.ParentID == "" {
+		name = firstNonEmpty(req.Mode, spec.Mode)
+	} else if strings.TrimSpace(req.Mode) == "" {
+		return "", false, fmt.Errorf("lorn: child invocation needs a mode")
+	}
+	var env Mode
 	if name != "" {
 		var ok bool
-		env, ok = rt.cfg.Envelopes[name]
+		env, ok = rt.cfg.Modes[name]
 		if !ok {
-			return "", false, fmt.Errorf("lorn: unknown envelope %q", name)
+			return "", false, fmt.Errorf("lorn: unknown mode %q", name)
 		}
 	}
 	on := true
@@ -108,18 +113,18 @@ func (rt *Runtime) envelopeAndContext(spec TurnSpec, req SubmitRequest) (string,
 	return name, on, nil
 }
 
-func (rt *Runtime) liveEnvelope(name string) (Envelope, error) {
+func (rt *Runtime) liveMode(name string) (Mode, error) {
 	if name == "" {
-		return Envelope{}, nil
+		return Mode{}, nil
 	}
-	env, ok := rt.cfg.Envelopes[name]
+	env, ok := rt.cfg.Modes[name]
 	if !ok {
-		return Envelope{}, fmt.Errorf("lorn: unknown envelope %q", name)
+		return Mode{}, fmt.Errorf("lorn: unknown mode %q", name)
 	}
 	return env, nil
 }
 
-func shapeOutput(env Envelope, text string) (string, error) {
+func shapeOutput(env Mode, text string) (string, error) {
 	switch env.Output {
 	case "", "text":
 		return text, nil
@@ -128,7 +133,7 @@ func shapeOutput(env Envelope, text string) (string, error) {
 	case "tool_calls":
 		return shapeToolCalls(text, env.Tools), nil
 	default:
-		return "", fmt.Errorf("lorn: unknown envelope output %q", env.Output)
+		return "", fmt.Errorf("lorn: unknown mode output %q", env.Output)
 	}
 }
 
