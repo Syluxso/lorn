@@ -12,6 +12,8 @@ type DriverConfig struct {
 	Driver  string `yaml:"driver"`
 	DSN     string `yaml:"dsn"`
 	Brokers string `yaml:"brokers"`
+	Topic   string `yaml:"topic"`
+	Group   string `yaml:"group"`
 }
 
 // TurnSpec is one named turn. Steps lists step names in order.
@@ -32,6 +34,7 @@ type ModelSpec struct {
 	BaseURL   string `yaml:"baseUrl"`
 	APIKeyEnv string `yaml:"apiKeyEnv"`
 	Model     string `yaml:"model"`
+	Timeout   string `yaml:"timeout"`
 }
 
 // Config is the live runtime config. Change it while the process runs.
@@ -57,9 +60,9 @@ func DefaultConfig() Config {
 		},
 		Models: map[string]ModelSpec{
 			"echo":   {Driver: "echo"},
-			"openai": {Driver: "openai", BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY", Model: "gpt-4o-mini"},
-			"grok":   {Driver: "grok", BaseURL: "https://api.x.ai/v1", APIKeyEnv: "XAI_API_KEY", Model: "grok-4"},
-			"claude": {Driver: "claude", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Model: "claude-sonnet-4-5"},
+			"openai": {Driver: "openai", BaseURL: "https://api.openai.com/v1", APIKeyEnv: "OPENAI_API_KEY", Model: "gpt-4o-mini", Timeout: "60s"},
+			"grok":   {Driver: "grok", BaseURL: "https://api.x.ai/v1", APIKeyEnv: "XAI_API_KEY", Model: "grok-4", Timeout: "60s"},
+			"claude": {Driver: "claude", BaseURL: "https://api.anthropic.com", APIKeyEnv: "ANTHROPIC_API_KEY", Model: "claude-sonnet-4-5", Timeout: "60s"},
 		},
 	}
 }

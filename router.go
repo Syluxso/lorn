@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 // LLMOpener builds a model client from one config entry.
@@ -61,8 +62,8 @@ type Router struct {
 }
 
 // Complete routes one model call. It reads config at call time.
-// A missing name, an unknown name, or an unknown driver uses echo.
-// The requested model name stays on the echo result so the step record shows it.
+// A missing or unknown model name uses echo.
+// A named driver that is not registered returns an error.
 func (r Router) Complete(ctx context.Context, req Completion) (CompletionResult, error) {
 	name := strings.TrimSpace(req.Model)
 	if name == "" {
@@ -75,7 +76,7 @@ func (r Router) Complete(ctx context.Context, req Completion) (CompletionResult,
 	}
 	open, found := lookupLLM(spec.Driver)
 	if !found {
-		return Echo{}.Complete(ctx, req)
+		return CompletionResult{}, fmt.Errorf("lorn: unknown model driver %q", spec.Driver)
 	}
 	return open(spec).Complete(ctx, req)
 }
@@ -171,6 +172,15 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 }
 
 func doModel(ctx context.Context, spec ModelSpec, path string, raw []byte, auth string) ([]byte, error) {
+	timeout, err := modelTimeout(spec)
+	if err != nil {
+		return nil, err
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	client := http.DefaultClient
 	base := strings.TrimRight(spec.BaseURL, "/")
 	if base == "" {
@@ -207,4 +217,16 @@ func doModel(ctx context.Context, spec ModelSpec, path string, raw []byte, auth 
 		return nil, fmt.Errorf("lorn: model %s: %s", spec.Driver, strings.TrimSpace(string(body)))
 	}
 	return body, nil
+}
+
+func modelTimeout(spec ModelSpec) (time.Duration, error) {
+	raw := strings.TrimSpace(spec.Timeout)
+	if raw == "" {
+		return 60 * time.Second, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("lorn: model timeout %q: %w", spec.Timeout, err)
+	}
+	return d, nil
 }

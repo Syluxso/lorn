@@ -164,16 +164,12 @@ func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
 	}
 }
 
-func TestKafkaStubSelectedByConfig(t *testing.T) {
+func TestKafkaNeedsBrokers(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Async.Driver = "kafka"
-	cfg.Async.Brokers = "localhost:9092"
-	rt, err := Open(context.Background(), cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = rt.Submit(context.Background(), SubmitRequest{Input: "x"})
-	if err != ErrKafkaStub {
+	cfg.Async.Brokers = " "
+	_, err := Open(context.Background(), cfg, nil)
+	if err == nil || !strings.Contains(err.Error(), "needs brokers") {
 		t.Fatalf("got %v", err)
 	}
 }

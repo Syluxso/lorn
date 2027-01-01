@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLiveModelRoute(t *testing.T) {
@@ -116,8 +117,36 @@ func TestLLMDriversAndEchoFallback(t *testing.T) {
 		t.Fatalf("unset model %+v err=%v", out, err)
 	}
 	cfg.Models["bad"] = ModelSpec{Driver: "not-a-driver", BaseURL: "http://127.0.0.1:1"}
-	out, err = r.Complete(ctx, Completion{Model: "bad", Messages: messages})
-	if err != nil || out.Text != "hello" || out.Model != "bad" {
-		t.Fatalf("unknown driver %+v err=%v", out, err)
+	_, err = r.Complete(ctx, Completion{Model: "bad", Messages: messages})
+	if err == nil || !strings.Contains(err.Error(), `unknown model driver "not-a-driver"`) {
+		t.Fatalf("unknown driver err=%v", err)
+	}
+}
+
+func TestModelTimeout(t *testing.T) {
+	ctx := context.Background()
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"late"}}]}`))
+	}))
+	defer slow.Close()
+
+	cfg := DefaultConfig()
+	cfg.Models["echo"] = ModelSpec{Driver: "echo", Timeout: "1ns"}
+	cfg.Models["openai"] = ModelSpec{Driver: "openai", BaseURL: slow.URL, Model: "gpt-4o-mini", Timeout: "40ms"}
+	r := Router{cfg: &cfg, client: http.DefaultClient}
+	messages := []Message{{Role: "user", Content: "hello"}}
+
+	out, err := r.Complete(ctx, Completion{Model: "echo", Messages: messages})
+	if err != nil || out.Text != "hello" || out.Model != "echo" {
+		t.Fatalf("echo %+v err=%v", out, err)
+	}
+	if _, err := r.Complete(ctx, Completion{Model: "openai", Messages: messages}); err == nil {
+		t.Fatal("expected timeout")
+	}
+	cfg.Models["openai"] = ModelSpec{Driver: "openai", BaseURL: slow.URL, Model: "gpt-4o-mini", Timeout: "nope"}
+	if _, err := r.Complete(ctx, Completion{Model: "openai", Messages: messages}); err == nil || !strings.Contains(err.Error(), "model timeout") {
+		t.Fatalf("bad timeout err=%v", err)
 	}
 }

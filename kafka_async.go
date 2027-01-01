@@ -1,21 +1,207 @@
 package lorn
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
 
-// Kafka is the async driver stub. Config can select it.
-// One message carries one run id. The producer and consumer are not wired yet.
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+const (
+	defaultKafkaTopic = "lorn.runs"
+	defaultKafkaGroup = "lorn"
+)
+
+// Kafka is the async driver that stores each run as one Kafka record.
+// Get reads the runs this process has enqueued. The topic is the queue.
 type Kafka struct {
-	Brokers string
+	cl      *kgo.Client
+	mu      sync.Mutex
+	runs    map[string]RunRecord
+	claimed map[string]*kgo.Record
 }
 
-// Enqueue reports that the Kafka driver is still a stub.
-func (Kafka) Enqueue(context.Context, RunRecord) error { return ErrKafkaStub }
+// OpenKafka connects to the brokers in cfg. Brokers is required.
+// Topic defaults to lorn.runs. Group defaults to lorn.
+func OpenKafka(ctx context.Context, cfg DriverConfig) (*Kafka, error) {
+	brokers := splitBrokers(cfg.Brokers)
+	if len(brokers) == 0 {
+		return nil, fmt.Errorf("lorn: kafka async driver needs brokers")
+	}
+	topic := strings.TrimSpace(cfg.Topic)
+	if topic == "" {
+		topic = defaultKafkaTopic
+	}
+	group := strings.TrimSpace(cfg.Group)
+	if group == "" {
+		group = defaultKafkaGroup
+	}
+	cl, err := kgo.NewClient(
+		kgo.SeedBrokers(brokers...),
+		kgo.ClientID("lorn"),
+		kgo.DefaultProduceTopic(topic),
+		kgo.ConsumeTopics(topic),
+		kgo.ConsumerGroup(group),
+		kgo.Balancers(kgo.CooperativeStickyBalancer()),
+		kgo.DisableAutoCommit(),
+		kgo.AllowAutoTopicCreation(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("lorn: kafka: %w", err)
+	}
+	_ = ctx
+	return &Kafka{
+		cl:      cl,
+		runs:    map[string]RunRecord{},
+		claimed: map[string]*kgo.Record{},
+	}, nil
+}
 
-// Claim reports that the Kafka driver is still a stub.
-func (Kafka) Claim(context.Context) (RunRecord, error) { return RunRecord{}, ErrKafkaStub }
+// Close closes the Kafka client.
+func (k *Kafka) Close() error {
+	k.cl.Close()
+	return nil
+}
 
-// Complete reports that the Kafka driver is still a stub.
-func (Kafka) Complete(context.Context, string, string, string) error { return ErrKafkaStub }
+// Enqueue writes one queued run to the topic.
+func (k *Kafka) Enqueue(ctx context.Context, rec RunRecord) error {
+	rec.Status = "queued"
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	err = k.cl.ProduceSync(ctx, &kgo.Record{Key: []byte(rec.ID), Value: raw}).FirstErr()
+	if err != nil {
+		return fmt.Errorf("lorn: kafka enqueue: %w", err)
+	}
+	k.mu.Lock()
+	k.runs[rec.ID] = rec
+	k.mu.Unlock()
+	return nil
+}
 
-// Get reports that the Kafka driver is still a stub.
-func (Kafka) Get(context.Context, string) (RunRecord, error) { return RunRecord{}, ErrKafkaStub }
+// Claim returns the next queued run. It waits while this process has queued runs.
+func (k *Kafka) Claim(ctx context.Context) (RunRecord, error) {
+	wait := 40 * time.Millisecond
+	if k.hasQueued() {
+		wait = 5 * time.Second
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		if err := ctx.Err(); err != nil {
+			return RunRecord{}, err
+		}
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return RunRecord{}, ErrEmpty
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, remain)
+		fetches := k.cl.PollRecords(pollCtx, 1)
+		cancel()
+		rec, err := firstKafkaRecord(fetches)
+		if err != nil {
+			return RunRecord{}, err
+		}
+		if rec == nil {
+			if !k.hasQueued() {
+				return RunRecord{}, ErrEmpty
+			}
+			continue
+		}
+		var run RunRecord
+		if err := json.Unmarshal(rec.Value, &run); err != nil {
+			return RunRecord{}, fmt.Errorf("lorn: kafka claim: %w", err)
+		}
+		run.Status = "running"
+		saved := *rec
+		k.mu.Lock()
+		k.runs[run.ID] = run
+		k.claimed[run.ID] = &saved
+		k.mu.Unlock()
+		return run, nil
+	}
+}
+
+// Complete stores the terminal status and commits the claimed record.
+func (k *Kafka) Complete(ctx context.Context, id, status, errText string) error {
+	k.mu.Lock()
+	rec, ok := k.runs[id]
+	msg := k.claimed[id]
+	if ok {
+		rec.Status = status
+		rec.Error = errText
+		k.runs[id] = rec
+	}
+	delete(k.claimed, id)
+	k.mu.Unlock()
+	if msg == nil {
+		if !ok {
+			return fmt.Errorf("lorn: kafka run %s is not claimed", id)
+		}
+		return nil
+	}
+	if err := k.cl.CommitRecords(ctx, msg); err != nil {
+		return fmt.Errorf("lorn: kafka complete: %w", err)
+	}
+	return nil
+}
+
+// Get loads a run this process has enqueued.
+func (k *Kafka) Get(ctx context.Context, id string) (RunRecord, error) {
+	_ = ctx
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	rec, ok := k.runs[id]
+	if !ok {
+		return RunRecord{}, fmt.Errorf("lorn: run %s not found", id)
+	}
+	return rec, nil
+}
+
+func (k *Kafka) hasQueued() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for _, rec := range k.runs {
+		if rec.Status == "queued" {
+			return true
+		}
+	}
+	return false
+}
+
+func firstKafkaRecord(fetches kgo.Fetches) (*kgo.Record, error) {
+	var rec *kgo.Record
+	var fatal error
+	fetches.EachError(func(_ string, _ int32, err error) {
+		if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return
+		}
+		fatal = err
+	})
+	fetches.EachRecord(func(r *kgo.Record) {
+		if rec == nil {
+			rec = r
+		}
+	})
+	if rec != nil {
+		return rec, nil
+	}
+	return nil, fatal
+}
+
+func splitBrokers(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}

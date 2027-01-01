@@ -8,9 +8,6 @@ import (
 // ErrEmpty means the async queue has no queued run.
 var ErrEmpty = errors.New("lorn: no queued run")
 
-// ErrKafkaStub means the Kafka driver is selected but not implemented yet.
-var ErrKafkaStub = errors.New("lorn: kafka async driver is a stub")
-
 // RunRecord is the internal execution of one turn.
 // In this draft the run id and the turn id are the same value.
 type RunRecord struct {

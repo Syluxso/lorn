@@ -15,9 +15,9 @@ import "github.com/Syluxso/lorn"
 ## What a turn does
 
 1. Config names the turn and the steps inside it.
-2. The async driver queues an internal run for that turn. SQLite is the default. Kafka is a stub you can select.
+2. The async driver queues an internal run for that turn. SQLite is the default. Kafka is available when you set brokers.
 3. The loop claims the run and calls the model once per step.
-4. Each step can name a different model. Submit can override that model for one turn. A model name maps to echo, openai, grok, or claude. An unknown name uses echo. Change the live config to route the next turn without a restart.
+4. Each step can name a different model. Submit can override that model for one turn. A model name maps to echo, openai, grok, or claude. An unknown model name uses echo. A driver name that is not registered returns an error. Each HTTP model has a timeout. An empty timeout is 60s. Change the live config to route the next turn without a restart.
 5. The memory driver stores the steps. SQLite is the default. Postgres is available when you set its DSN.
 6. Auth is off unless you set `Runtime.Auth`. Empty identity fields stay null.
 
@@ -52,7 +52,7 @@ steps:
   reply: {}
 ```
 
-`driver: kafka` selects the Kafka stub. `driver: postgres` on `memory` opens Postgres. `RegisterAsync` and `RegisterMemory` add another driver that config can select. The agent loop stays the same.
+`driver: kafka` with `brokers` uses Kafka. `topic` defaults to `lorn.runs`. `group` defaults to `lorn`. `driver: postgres` on `memory` opens Postgres. `RegisterAsync`, `RegisterMemory`, and `RegisterLLM` add another driver that config can select. The agent loop stays the same.
 
 ## Surfaces
 

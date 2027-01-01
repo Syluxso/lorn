@@ -48,7 +48,7 @@ func openAsync(ctx context.Context, cfg DriverConfig) (Async, error) {
 		}
 		return OpenSQLiteAsync(ctx, dsn)
 	case "kafka":
-		return Kafka{Brokers: cfg.Brokers}, nil
+		return OpenKafka(ctx, cfg)
 	default:
 		if open, ok := lookupAsync(cfg.Driver); ok {
 			return open(ctx, cfg)
