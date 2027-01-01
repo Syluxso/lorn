@@ -22,6 +22,7 @@ type RunRecord struct {
 	Error          string
 	Envelope       string
 	Context        *bool
+	MaxLoops       int
 }
 
 // StepRecord is one stored model call inside a turn.
