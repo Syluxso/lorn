@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="logo.jpg" alt="Lorn" width="200">
+</p>
+
+<p align="center">
+  <a href="https://lornio.org">lornio.org</a>
+</p>
+
 # Lorn
 
 Headless async Go agent runtime. Module `github.com/Syluxso/lorn`. Version `1.0.0`. No harness. No chat app. One loop behind the library, the CLI, HTTP, and MCP.
