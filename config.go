@@ -39,10 +39,18 @@ type ModelSpec struct {
 	Timeout   string `yaml:"timeout"`
 }
 
+// ProcessorConfig selects the optional long-running queue processor.
+// Driver "none" is the default. "poll" is the built-in. Any other name is a registered processor.
+type ProcessorConfig struct {
+	Driver   string `yaml:"driver"`
+	Interval string `yaml:"interval"`
+}
+
 // Config is the live runtime config. Change it while the process runs.
 type Config struct {
 	Async     DriverConfig         `yaml:"async"`
 	Memory    DriverConfig         `yaml:"memory"`
+	Processor ProcessorConfig      `yaml:"processor"`
 	Turns     map[string]TurnSpec  `yaml:"turns"`
 	Steps     map[string]StepSpec  `yaml:"steps"`
 	Models    map[string]ModelSpec `yaml:"models"`
@@ -53,8 +61,9 @@ type Config struct {
 // The model name "echo" uses the built-in echo client.
 func DefaultConfig() Config {
 	return Config{
-		Async:  DriverConfig{Driver: "sqlite", DSN: "lorn-async.db"},
-		Memory: DriverConfig{Driver: "sqlite", DSN: "lorn.db"},
+		Async:     DriverConfig{Driver: "sqlite", DSN: "lorn-async.db"},
+		Memory:    DriverConfig{Driver: "sqlite", DSN: "lorn.db"},
+		Processor: ProcessorConfig{Driver: "none", Interval: "250ms"},
 		Turns: map[string]TurnSpec{
 			"agent": {Model: "echo", Steps: []string{"reply"}},
 		},

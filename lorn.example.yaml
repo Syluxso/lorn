@@ -4,6 +4,9 @@ async:
 memory:
   driver: sqlite
   dsn: lorn.db
+processor:
+  driver: none
+  interval: 250ms
 turns:
   agent:
     model: echo

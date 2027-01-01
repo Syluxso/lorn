@@ -31,7 +31,7 @@ var root = &cobra.Command{
 func init() {
 	root.SetVersionTemplate(Version + "\n")
 	root.CompletionOptions.DisableDefaultCmd = true
-	root.AddCommand(turnCmd, runCmd, serveCmd, mcpCmd)
+	root.AddCommand(turnCmd, runCmd, serveCmd, mcpCmd, processCmd)
 }
 
 // Execute runs the root command.

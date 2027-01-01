@@ -121,18 +121,30 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	return rec.ID, nil
 }
 
-// Drain claims and executes queued runs until the queue is empty.
+// ExecuteOne claims and executes one queued run.
+// It returns ErrEmpty when the queue has nothing to claim.
+// It does not loop and it does not start a background process.
+func (rt *Runtime) ExecuteOne(ctx context.Context) error {
+	rec, err := rt.async.Claim(ctx)
+	if err != nil {
+		return err
+	}
+	if err := rt.execute(ctx, rec); err != nil {
+		_ = rt.async.Complete(ctx, rec.ID, "failed", err.Error())
+		return err
+	}
+	return nil
+}
+
+// Drain executes queued runs until the queue is empty.
+// The caller asked for this pass. It returns when the queue is empty.
 func (rt *Runtime) Drain(ctx context.Context) error {
 	for {
-		rec, err := rt.async.Claim(ctx)
+		err := rt.ExecuteOne(ctx)
 		if err == ErrEmpty {
 			return nil
 		}
 		if err != nil {
-			return err
-		}
-		if err := rt.execute(ctx, rec); err != nil {
-			_ = rt.async.Complete(ctx, rec.ID, "failed", err.Error())
 			return err
 		}
 	}

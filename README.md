@@ -7,10 +7,12 @@ A **turn** is what you submit. A **step** is one model call in that turn. A **ru
 ## Loop
 
 1. Config names the turn, its model, and its step names in order.
-2. Submit writes a queued run. SQLite is the default queue (`lorn-async.db`).
-3. Drain claims the run and calls the model once per step.
+2. `Submit` only enqueues a run. SQLite is the default queue (`lorn-async.db`). Enqueue does not start work.
+3. `ExecuteOne` claims and executes one run when the caller asks. `Drain` repeats that until the queue is empty, then returns. Neither starts a background process.
 4. Memory stores each step. SQLite is the default (`lorn.db`).
 5. The run status becomes `completed` or `failed`.
+
+`lorn turn`, `lorn serve`, and `lorn mcp` call `Drain` after submit because that command asked for the result. The long-running processor is not part of those commands.
 
 Model for a step, first non-empty wins: submit `--model` / JSON `model`, then the step `model`, then the turn `model`, then `echo`.
 
@@ -38,6 +40,9 @@ async:
 memory:
   driver: sqlite          # sqlite | postgres | a RegisterMemory name
   dsn: lorn.db            # postgres: postgres://user:pass@host/db?sslmode=disable
+processor:
+  driver: none            # none | poll | a runtime.Register name
+  interval: 250ms         # sleep after an empty database claim
 turns:
   agent:
     model: echo
@@ -127,6 +132,58 @@ envelopes:
     tools: []
 ```
 
+## Optional processor
+
+The processor is the runtime. Its job is to keep the queue moving. It ships in `github.com/Syluxso/lorn/runtime`. Package `lorn` does not import it. `Open` does not start it. Config default is `processor.driver: none`.
+
+| `processor.driver` | What runs |
+| --- | --- |
+| `none` | Nothing. `runtime.Start` returns a runtime whose `Run` returns immediately. |
+| `poll` | Built-in `Poller`. |
+| any `runtime.Register` name | That implementation. The built-in poller is not used. |
+
+`poll` calls `ExecuteOne` in a loop until the process is interrupted.
+
+- Async driver `kafka`: `ExecuteOne` claims by consuming the topic. The loop is the consumer. After an empty fetch it waits 20ms and claims again.
+- Any other async driver, including SQLite: `ExecuteOne` claims one row. After an empty claim it sleeps for `processor.interval` (default `250ms`).
+
+```yaml
+processor:
+  driver: poll
+  interval: 250ms
+```
+
+```sh
+go run ./cmd/lorn process --config lorn.yaml
+```
+
+With `driver: none` the command prints `processor off` and exits 0. With `poll` it runs until Ctrl-C. A canceled run exits 0.
+
+Library:
+
+```go
+import "github.com/Syluxso/lorn/runtime"
+
+cfg.Processor.Driver = "poll"
+proc, err := runtime.Start(ctx, cfg, nil) // nil LLM uses the config router
+err = proc.Run(ctx)                        // blocks; returns ctx.Err() on cancel
+```
+
+Replace the built-in. Register before `Start`. Config then names it. `Run` is the whole interface.
+
+```go
+type mine struct{}
+
+func (mine) Run(ctx context.Context) error { return nil }
+
+runtime.Register("mine", func(cfg lorn.Config, exec runtime.Exec) (runtime.Runtime, error) {
+    return mine{}, nil // exec is lorn.Runtime.ExecuteOne; call it or ignore it
+})
+cfg.Processor.Driver = "mine"
+```
+
+`exec` claims one run. A replacement can ignore it and use its own worker. An unknown processor name returns `lorn: unknown processor "..."`.
+
 ## CLI
 
 From this repo. Errors print `error: ...` on stderr and the process exits non-zero.
@@ -138,11 +195,12 @@ go run ./cmd/lorn turn --config lorn.yaml --turn agent --model echo-override --i
 go run ./cmd/lorn run --input "hello"    # same command as turn
 go run ./cmd/lorn serve --addr :8080 --config lorn.yaml
 go run ./cmd/lorn mcp --config lorn.yaml
+go run ./cmd/lorn process --config lorn.yaml
 ```
 
 | Flag | Commands | Default | Meaning |
 | --- | --- | --- | --- |
-| `--config` | all | none | YAML path. Empty uses defaults. |
+| `--config` | all, including `process` | none | YAML path. Empty uses defaults. |
 | `--input` | `turn`, `run` | empty | User text. |
 | `--turn` | `turn`, `run` | `agent` | Turn name in config. |
 | `--run` | `turn`, `run` | empty | Same as `--turn`, used only when `--turn` was not set. |
