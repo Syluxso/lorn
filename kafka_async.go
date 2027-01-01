@@ -151,6 +151,42 @@ func (k *Kafka) Complete(ctx context.Context, id, status, errText string) error 
 	return nil
 }
 
+// SaveUsage stores the roll-up token count on the in-process run.
+func (k *Kafka) SaveUsage(_ context.Context, id string, usage Usage) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	rec, ok := k.runs[id]
+	if !ok {
+		return fmt.Errorf("lorn: run %s not found", id)
+	}
+	rec.Usage = usage
+	k.runs[id] = rec
+	return nil
+}
+
+// Find lists runs this process enqueued that match the owner query.
+func (k *Kafka) Find(_ context.Context, q OwnerQuery) ([]RunRecord, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var out []RunRecord
+	for _, rec := range k.runs {
+		if q.TenantID != "" && rec.TenantID != q.TenantID {
+			continue
+		}
+		if q.UserID != "" && rec.UserID != q.UserID {
+			continue
+		}
+		if q.EntityID != "" && rec.EntityID != q.EntityID {
+			continue
+		}
+		if !ownerMatch(rec.Owner, q.Owner) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
 // Get loads a run this process has enqueued.
 func (k *Kafka) Get(ctx context.Context, id string) (RunRecord, error) {
 	_ = ctx

@@ -46,6 +46,13 @@ processor:
   driver: none            # none | poll | a runtime.Register name
   interval: 250ms         # sleep after an empty database claim
 maxLoops: 8               # cap for tool modes; mode none ignores this
+compaction:
+  driver: none            # none | window | a RegisterCompactor name
+  limit: 0                # compact when context has more messages than this
+usage:
+  driver: none            # none | provider | estimate | a RegisterUsage name
+  missing: ignore         # ignore | estimate
+  fields: [input, output, total]
 turns:
   agent:
     model: echo
@@ -80,6 +87,50 @@ models:
 ```
 
 `driver: kafka` with empty `brokers` fails at open. Kafka `Get` returns runs this process enqueued. The topic is the queue.
+
+An empty tenant id is one local scope. A set tenant id keeps context history inside that tenant. `Get` by id is not filtered. The queue worker claims every tenant. `Find` filters by tenant, user, entity, and owner keys.
+
+## Compaction
+
+Compaction is off by default. It runs only when context is on, the driver is not `none`, and the prior message count is above `limit`. The stored history stays complete. The model sees the compacted list.
+
+`window` keeps the last `limit` messages. Register another strategy before the turn:
+
+```go
+lorn.RegisterCompactor("mine", func(limit int) lorn.Compactor { return mine{n: limit} })
+```
+
+The submit value wins, then the turn `compaction`, then config. An unknown name returns `lorn: unknown compactor "..."`. `limit` `0` does not compact.
+
+```yaml
+turns:
+  agent:
+    compaction:
+      driver: window
+      limit: 8
+```
+
+## Usage
+
+Usage is off by default. `none` stores no counts. The run still completes.
+
+`provider` stores the counts the driver reported. `openai` and `grok` read `usage.prompt_tokens`, `usage.completion_tokens`, and `usage.total_tokens`. `claude` reads `usage.input_tokens` and `usage.output_tokens` and sets `total` to their sum. `estimate` counts about one token per four characters. `missing: estimate` fills that estimate only when the chosen counter returns all zeros.
+
+`fields` chooses which of `input`, `output`, and `total` are kept. A custom counter uses `RegisterUsage`. An unknown name returns `lorn: unknown usage counter "..."`.
+
+Counts are stored on the step, summed onto the turn, and stored on the run. The trace shows the run total. Zeros are omitted from JSON.
+
+## Owner
+
+`tenantId`, `userId`, `entityId`, and `owner` are optional. Empty values are omitted. When you set them, the run, the turn, and each step store them. `Find` returns the matching turns.
+
+```go
+id, _ := rt.Submit(ctx, lorn.SubmitRequest{
+    Input: "hello", EntityID: "card-1", Owner: map[string]string{"agent": "a1"},
+    Identity: lorn.Identity{TenantID: "t1", UserID: "u1"},
+})
+turns, _ := rt.Find(ctx, lorn.OwnerQuery{EntityID: "card-1"})
+```
 
 ## Envelopes
 
@@ -296,6 +347,10 @@ go run ./cmd/lorn process --config lorn.yaml
 | `--context` | `turn`, `run` | empty | `true` or `false`. Empty keeps the envelope default. |
 | `--max-loops` | `turn`, `run` | `0` | Model-call cap when a tool mode is on. `0` keeps the config value. |
 | `--tool-mode` | `turn`, `run` | empty | `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the turn, then the envelope. |
+| `--compaction` | `turn`, `run` | empty | `none`, `window`, or a registered name. Empty keeps the turn, then config. |
+| `--compaction-limit` | `turn`, `run` | `0` | Message count that starts compaction. `0` keeps the lower value. |
+| `--usage` | `turn`, `run` | empty | `none`, `provider`, `estimate`, or a registered counter. |
+| `--entity` | `turn`, `run` | empty | Optional owner entity id. |
 | `--trace` | `turn`, `run` | false | Also print the run id. |
 | `--addr` | `serve` | `:8080` | Listen address. |
 
@@ -339,7 +394,7 @@ run 9e859b8a-24ae-44af-8dd7-c71d0937b344
 {"status":"UP"}
 ```
 
-`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`, `maxLoops`, `toolMode`. `maxLoops` `0` or omitted keeps the config value. Empty `toolMode` keeps the turn, then the envelope.
+`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`, `maxLoops`, `toolMode`, `compaction`, `compactionLimit`, `usage`, `entityId`, `owner`. `maxLoops` `0` or omitted keeps the config value. Empty `toolMode` keeps the turn, then the envelope. Empty `compaction` and `usage` keep the turn, then config. `owner` is a string map. Empty owner fields are omitted from the turn JSON. A non-zero usage object has `input`, `output`, and `total`.
 
 Request:
 
@@ -400,10 +455,10 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"context":{"type":"boolean"},"envelope":{"type":"string"},"input":{"type":"string"},"maxLoops":{"type":"number"},"model":{"type":"string"},"toolMode":{"type":"string"},"turn":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"compaction":{"type":"string"},"compactionLimit":{"type":"number"},"context":{"type":"boolean"},"entityId":{"type":"string"},"envelope":{"type":"string"},"input":{"type":"string"},"maxLoops":{"type":"number"},"model":{"type":"string"},"owner":{"type":"object"},"toolMode":{"type":"string"},"turn":{"type":"string"},"usage":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
 ```
 
-`input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call. `maxLoops` `0` or omitted keeps the config value. `toolMode` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the turn, then the envelope.
+`input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call. `maxLoops` `0` or omitted keeps the config value. `toolMode` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the turn, then the envelope. `compaction` is `none`, `window`, or a registered name. `usage` is `none`, `provider`, `estimate`, or a registered counter. `owner` is a string map.
 
 Request `tools/call`:
 
@@ -465,7 +520,9 @@ rt, _ := lorn.Open(ctx, cfg, nil)       // nil LLM uses the config router
 id, _ := rt.Submit(ctx, lorn.SubmitRequest{Turn: "agent", Input: "hello", Model: "", ToolMode: "auto", MaxLoops: 4})
 _ = rt.Drain(ctx)
 turn, _ := rt.Get(ctx, id)   // public turn and steps
-tr, _ := rt.Trace(ctx, id)   // internal run
+tr, _ := rt.Trace(ctx, id)   // internal run; tr.Usage is the token roll-up when usage is on
 ```
+
+`lorn.RegisterCompactor` and `lorn.RegisterUsage` add strategies. Call them before the turn runs. Config `compaction.driver` and `usage.driver` select the names. `none` is the default for both.
 
 `rt.Auth = lorn.TokenAuth{Token: "secret", Identity: lorn.Identity{UserID: "u1"}}` turns auth on for HTTP and HTTP MCP. Leave `Auth` nil to skip it. Empty identity is stored as null and omitted from JSON.

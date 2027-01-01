@@ -83,14 +83,19 @@ func openMemory(ctx context.Context, cfg DriverConfig) (Memory, error) {
 
 // SubmitRequest starts one turn.
 type SubmitRequest struct {
-	Turn     string
-	Input    string
-	Model    string
-	Envelope string
-	Context  *bool
-	MaxLoops int
-	ToolMode string
-	Identity Identity
+	Turn            string
+	Input           string
+	Model           string
+	Envelope        string
+	Context         *bool
+	MaxLoops        int
+	ToolMode        string
+	EntityID        string
+	Owner           map[string]string
+	Compaction      string
+	CompactionLimit int
+	Usage           string
+	Identity        Identity
 }
 
 // Submit enqueues a turn. It does not execute it. Call Drain to execute the queue.
@@ -120,18 +125,24 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	if maxLoops == 0 {
 		maxLoops = spec.MaxLoops
 	}
+	compaction, compactionLimit := resolveCompaction(rt.cfg, spec, req)
 	rec := RunRecord{
-		ID:             uuid.NewString(),
-		Turn:           name,
-		Input:          req.Input,
-		Model:          req.Model,
-		Envelope:       envelope,
-		Context:        boolPtr(withContext),
-		MaxLoops:       maxLoops,
-		ToolMode:       toolMode,
-		OrganizationID: req.Identity.OrganizationID,
-		TenantID:       req.Identity.TenantID,
-		UserID:         req.Identity.UserID,
+		ID:              uuid.NewString(),
+		Turn:            name,
+		Input:           req.Input,
+		Model:           req.Model,
+		Envelope:        envelope,
+		Context:         boolPtr(withContext),
+		MaxLoops:        maxLoops,
+		ToolMode:        toolMode,
+		EntityID:        req.EntityID,
+		Owner:           req.Owner,
+		Compaction:      compaction,
+		CompactionLimit: compactionLimit,
+		UsageDriver:     resolveUsageDriver(rt.cfg, spec, req),
+		OrganizationID:  req.Identity.OrganizationID,
+		TenantID:        req.Identity.TenantID,
+		UserID:          req.Identity.UserID,
 	}
 	if err := rt.async.Enqueue(ctx, rec); err != nil {
 		return "", err
@@ -179,10 +190,16 @@ func (rt *Runtime) Get(ctx context.Context, id string) (Turn, error) {
 		return Turn{}, err
 	}
 	steps := make([]Step, 0, len(stored))
+	var used Usage
 	for _, s := range stored {
 		steps = append(steps, Step{
 			ID: s.ID, Seq: s.Seq, Name: s.Name, Role: s.Role, Content: s.Content, Model: s.Model,
+			UserID: s.UserID, EntityID: s.EntityID, Owner: s.Owner, Usage: s.Usage,
 		})
+		used = addUsage(used, s.Usage)
+	}
+	if used.empty() {
+		used = rec.Usage
 	}
 	return Turn{
 		ID:             rec.ID,
@@ -195,6 +212,9 @@ func (rt *Runtime) Get(ctx context.Context, id string) (Turn, error) {
 		OrganizationID: rec.OrganizationID,
 		TenantID:       rec.TenantID,
 		UserID:         rec.UserID,
+		EntityID:       rec.EntityID,
+		Owner:          rec.Owner,
+		Usage:          used,
 		Steps:          steps,
 	}, nil
 }
@@ -212,7 +232,39 @@ func (rt *Runtime) Trace(ctx context.Context, id string) (Trace, error) {
 	if err != nil {
 		return Trace{}, err
 	}
-	return Trace{RunID: rec.ID, TurnID: rec.ID, Status: rec.Status, Error: rec.Error}, nil
+	return Trace{RunID: rec.ID, TurnID: rec.ID, Status: rec.Status, Error: rec.Error, Usage: rec.Usage}, nil
+}
+
+// OwnerQuery selects runs by optional owner fields. Empty fields do not filter.
+type OwnerQuery struct {
+	TenantID string
+	UserID   string
+	EntityID string
+	Owner    map[string]string
+}
+
+// Find returns turns whose stored owner matches the query.
+func (rt *Runtime) Find(ctx context.Context, q OwnerQuery) ([]Turn, error) {
+	type finder interface {
+		Find(context.Context, OwnerQuery) ([]RunRecord, error)
+	}
+	list, ok := rt.async.(finder)
+	if !ok {
+		return nil, fmt.Errorf("lorn: async driver cannot list runs")
+	}
+	recs, err := list.Find(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Turn, 0, len(recs))
+	for _, rec := range recs {
+		turn, err := rt.Get(ctx, rec.ID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, turn)
+	}
+	return out, nil
 }
 
 func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
@@ -248,7 +300,11 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	}
 	if withContext {
 		if store, ok := rt.mem.(ContextStore); ok {
-			prior, err := store.Prior(ctx, rec.Turn, rec.ID)
+			prior, err := store.Prior(ctx, rec.TenantID, rec.Turn, rec.ID)
+			if err != nil {
+				return err
+			}
+			prior, err = rt.compact(ctx, rec, prior)
 			if err != nil {
 				return err
 			}
@@ -267,6 +323,7 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	}
 	maxLoops := maxLoopsFor(rt.cfg, rec)
 	seq := 1
+	var roll Usage
 	for i, name := range names {
 		step := rt.cfg.Steps[name]
 		callMessages := messages
@@ -281,7 +338,8 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 				return fmt.Errorf("lorn: tool mode required needs a tool")
 			}
 		}
-		out, err := rt.llm.Complete(ctx, Completion{Model: model, Messages: callMessages, Tools: defs})
+		call := Completion{Model: model, Messages: callMessages, Tools: defs}
+		out, err := rt.llm.Complete(ctx, call)
 		if err != nil {
 			return err
 		}
@@ -293,17 +351,13 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 		if withContext {
 			remembered = append(remembered, Message{Role: "assistant", Content: text})
 		}
-		if err := rt.mem.AppendStep(ctx, StepRecord{
-			ID:      uuid.NewString(),
-			TurnID:  rec.ID,
-			Seq:     seq,
-			Name:    name,
-			Role:    "assistant",
-			Content: text,
-			Model:   out.Model,
-		}); err != nil {
+		used, err := rt.recordStep(ctx, rec, StepRecord{
+			ID: uuid.NewString(), TurnID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
+		}, call, out, true)
+		if err != nil {
 			return err
 		}
+		roll = addUsage(roll, used)
 		seq++
 		if len(defs) > 0 {
 			calls := parseToolCalls(text)
@@ -319,20 +373,15 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 					if withContext {
 						remembered = append(remembered, msg)
 					}
-					if err := rt.mem.AppendStep(ctx, StepRecord{
-						ID:      uuid.NewString(),
-						TurnID:  rec.ID,
-						Seq:     seq,
-						Name:    res.Name,
-						Role:    "tool",
-						Content: content,
-						Model:   model,
-					}); err != nil {
+					if _, err := rt.recordStep(ctx, rec, StepRecord{
+						ID: uuid.NewString(), TurnID: rec.ID, Seq: seq, Name: res.Name, Role: "tool", Content: content, Model: model,
+					}, Completion{}, CompletionResult{}, false); err != nil {
 						return err
 					}
 					seq++
 				}
-				out, err = rt.llm.Complete(ctx, Completion{Model: model, Messages: messages, Tools: defs})
+				call = Completion{Model: model, Messages: messages, Tools: defs}
+				out, err = rt.llm.Complete(ctx, call)
 				if err != nil {
 					return err
 				}
@@ -344,17 +393,13 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 				if withContext {
 					remembered = append(remembered, Message{Role: "assistant", Content: text})
 				}
-				if err := rt.mem.AppendStep(ctx, StepRecord{
-					ID:      uuid.NewString(),
-					TurnID:  rec.ID,
-					Seq:     seq,
-					Name:    name,
-					Role:    "assistant",
-					Content: text,
-					Model:   out.Model,
-				}); err != nil {
+				used, err = rt.recordStep(ctx, rec, StepRecord{
+					ID: uuid.NewString(), TurnID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
+				}, call, out, true)
+				if err != nil {
 					return err
 				}
+				roll = addUsage(roll, used)
 				seq++
 				loops++
 				calls = parseToolCalls(text)
@@ -363,24 +408,52 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	}
 	if withContext {
 		if store, ok := rt.mem.(ContextStore); ok {
-			if err := store.Remember(ctx, rec.Turn, rec.ID, remembered); err != nil {
+			if err := store.Remember(ctx, rec.TenantID, rec.Turn, rec.ID, remembered); err != nil {
 				return err
 			}
 		}
 	}
+	if err := saveRunUsage(ctx, rt.async, rec.ID, roll); err != nil {
+		return err
+	}
 	return rt.async.Complete(ctx, rec.ID, "completed", "")
 }
 
+func (rt *Runtime) recordStep(ctx context.Context, rec RunRecord, step StepRecord, call Completion, out CompletionResult, count bool) (Usage, error) {
+	if count {
+		u, err := rt.countUsage(ctx, call, out, rec.UsageDriver)
+		if err != nil {
+			return Usage{}, err
+		}
+		step.Usage = u
+	}
+	step.UserID = rec.UserID
+	step.EntityID = rec.EntityID
+	step.Owner = rec.Owner
+	if err := rt.mem.AppendStep(ctx, step); err != nil {
+		return Usage{}, err
+	}
+	return step.Usage, nil
+}
+
+func saveRunUsage(ctx context.Context, async Async, id string, usage Usage) error {
+	if usage.empty() {
+		return nil
+	}
+	type saver interface {
+		SaveUsage(context.Context, string, Usage) error
+	}
+	store, ok := async.(saver)
+	if !ok {
+		return nil
+	}
+	return store.SaveUsage(ctx, id, usage)
+}
+
 func (rt *Runtime) finishShaped(ctx context.Context, rec RunRecord, name, model, text string, _ []Message) error {
-	if err := rt.mem.AppendStep(ctx, StepRecord{
-		ID:      uuid.NewString(),
-		TurnID:  rec.ID,
-		Seq:     1,
-		Name:    name,
-		Role:    "assistant",
-		Content: text,
-		Model:   model,
-	}); err != nil {
+	if _, err := rt.recordStep(ctx, rec, StepRecord{
+		ID: uuid.NewString(), TurnID: rec.ID, Seq: 1, Name: name, Role: "assistant", Content: text, Model: model,
+	}, Completion{}, CompletionResult{}, false); err != nil {
 		return err
 	}
 	return rt.async.Complete(ctx, rec.ID, "completed", "")

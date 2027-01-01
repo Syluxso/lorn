@@ -81,8 +81,8 @@ func mergeEnvelope(base, over Envelope) Envelope {
 
 // ContextStore keeps prior messages for turns with context enabled.
 type ContextStore interface {
-	Prior(ctx context.Context, turnName, exceptTurnID string) ([]Message, error)
-	Remember(ctx context.Context, turnName, turnID string, msgs []Message) error
+	Prior(ctx context.Context, tenant, turnName, exceptTurnID string) ([]Message, error)
+	Remember(ctx context.Context, tenant, turnName, turnID string, msgs []Message) error
 }
 
 func (rt *Runtime) envelopeAndContext(spec TurnSpec, req SubmitRequest) (string, bool, error) {

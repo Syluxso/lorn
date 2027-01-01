@@ -44,17 +44,34 @@ CREATE TABLE IF NOT EXISTS lorn_steps (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     model TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    entity_id TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    input_tokens INT NOT NULL DEFAULT 0,
+    output_tokens INT NOT NULL DEFAULT 0,
+    total_tokens INT NOT NULL DEFAULT 0,
     UNIQUE (turn_id, seq)
 )`)
+	if err != nil {
+		return err
+	}
+	_, err = m.db.ExecContext(ctx, `
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS user_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS entity_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS input_tokens INT NOT NULL DEFAULT 0;
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS output_tokens INT NOT NULL DEFAULT 0;
+ALTER TABLE lorn_steps ADD COLUMN IF NOT EXISTS total_tokens INT NOT NULL DEFAULT 0;
+`)
 	return err
 }
 
 // AppendStep stores one step.
 func (m *PostgresMemory) AppendStep(ctx context.Context, step StepRecord) error {
 	_, err := m.db.ExecContext(ctx, `
-INSERT INTO lorn_steps (id, turn_id, seq, name, role, content, model)
-VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		step.ID, step.TurnID, step.Seq, step.Name, step.Role, step.Content, step.Model)
+INSERT INTO lorn_steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+		step.ID, step.TurnID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total)
 	if err != nil {
 		return fmt.Errorf("lorn: postgres step: %w", err)
 	}
@@ -64,7 +81,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 // Steps lists steps for one turn in order.
 func (m *PostgresMemory) Steps(ctx context.Context, turnID string) ([]StepRecord, error) {
 	rows, err := m.db.QueryContext(ctx, `
-SELECT id, turn_id, seq, name, role, content, model
+SELECT id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens
 FROM lorn_steps WHERE turn_id = $1 ORDER BY seq`, turnID)
 	if err != nil {
 		return nil, err
@@ -73,9 +90,11 @@ FROM lorn_steps WHERE turn_id = $1 ORDER BY seq`, turnID)
 	var out []StepRecord
 	for rows.Next() {
 		var s StepRecord
-		if err := rows.Scan(&s.ID, &s.TurnID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model); err != nil {
+		var owner string
+		if err := rows.Scan(&s.ID, &s.TurnID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total); err != nil {
 			return nil, err
 		}
+		s.Owner = decodeOwner(owner)
 		out = append(out, s)
 	}
 	return out, rows.Err()
@@ -89,17 +108,23 @@ CREATE TABLE IF NOT EXISTS lorn_context_msgs (
     turn_name TEXT NOT NULL,
     seq INT NOT NULL,
     role TEXT NOT NULL,
-    content TEXT NOT NULL
+    content TEXT NOT NULL,
+    tenant TEXT NOT NULL DEFAULT ''
 )`)
+	if err != nil {
+		return err
+	}
+	_, err = m.db.ExecContext(ctx, `ALTER TABLE lorn_context_msgs ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT ''`)
 	return err
 }
 
-// Prior returns earlier messages for the same turn name.
-func (m *PostgresMemory) Prior(ctx context.Context, turnName, exceptTurnID string) ([]Message, error) {
+// Prior returns earlier messages for the same turn name and tenant.
+// An empty tenant is the single local scope.
+func (m *PostgresMemory) Prior(ctx context.Context, tenant, turnName, exceptTurnID string) ([]Message, error) {
 	rows, err := m.db.QueryContext(ctx, `
 SELECT role, content FROM lorn_context_msgs
-WHERE turn_name = $1 AND turn_id <> $2
-ORDER BY id`, turnName, exceptTurnID)
+WHERE turn_name = $1 AND turn_id <> $2 AND tenant = $3
+ORDER BY id`, turnName, exceptTurnID, tenant)
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +141,11 @@ ORDER BY id`, turnName, exceptTurnID)
 }
 
 // Remember stores messages for a later turn with context on.
-func (m *PostgresMemory) Remember(ctx context.Context, turnName, turnID string, msgs []Message) error {
+func (m *PostgresMemory) Remember(ctx context.Context, tenant, turnName, turnID string, msgs []Message) error {
 	for i, msg := range msgs {
 		if _, err := m.db.ExecContext(ctx, `
-INSERT INTO lorn_context_msgs (turn_id, turn_name, seq, role, content)
-VALUES ($1, $2, $3, $4, $5)`, turnID, turnName, i, msg.Role, msg.Content); err != nil {
+INSERT INTO lorn_context_msgs (turn_id, turn_name, seq, role, content, tenant)
+VALUES ($1, $2, $3, $4, $5, $6)`, turnID, turnName, i, msg.Role, msg.Content, tenant); err != nil {
 			return fmt.Errorf("lorn: postgres context: %w", err)
 		}
 	}

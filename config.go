@@ -18,12 +18,14 @@ type DriverConfig struct {
 
 // TurnSpec is one named turn. Steps lists step names in order.
 type TurnSpec struct {
-	Model    string   `yaml:"model"`
-	Steps    []string `yaml:"steps"`
-	Envelope string   `yaml:"envelope"`
-	Context  *bool    `yaml:"context"`
-	MaxLoops int      `yaml:"maxLoops"`
-	ToolMode string   `yaml:"toolMode"`
+	Model      string           `yaml:"model"`
+	Steps      []string         `yaml:"steps"`
+	Envelope   string           `yaml:"envelope"`
+	Context    *bool            `yaml:"context"`
+	MaxLoops   int              `yaml:"maxLoops"`
+	ToolMode   string           `yaml:"toolMode"`
+	Compaction CompactionConfig `yaml:"compaction"`
+	Usage      string           `yaml:"usage"`
 }
 
 // StepSpec is one named step. Model overrides the turn model when it is set.
@@ -50,14 +52,16 @@ type ProcessorConfig struct {
 
 // Config is the live runtime config. Change it while the process runs.
 type Config struct {
-	Async     DriverConfig         `yaml:"async"`
-	Memory    DriverConfig         `yaml:"memory"`
-	Processor ProcessorConfig      `yaml:"processor"`
-	Turns     map[string]TurnSpec  `yaml:"turns"`
-	Steps     map[string]StepSpec  `yaml:"steps"`
-	Models    map[string]ModelSpec `yaml:"models"`
-	Envelopes map[string]Envelope  `yaml:"envelopes"`
-	MaxLoops  int                  `yaml:"maxLoops"`
+	Async      DriverConfig         `yaml:"async"`
+	Memory     DriverConfig         `yaml:"memory"`
+	Processor  ProcessorConfig      `yaml:"processor"`
+	Turns      map[string]TurnSpec  `yaml:"turns"`
+	Steps      map[string]StepSpec  `yaml:"steps"`
+	Models     map[string]ModelSpec `yaml:"models"`
+	Envelopes  map[string]Envelope  `yaml:"envelopes"`
+	MaxLoops   int                  `yaml:"maxLoops"`
+	Compaction CompactionConfig     `yaml:"compaction"`
+	Usage      UsageConfig          `yaml:"usage"`
 }
 
 // DefaultConfig is the zero-setup local path. Both drivers are SQLite.
@@ -65,10 +69,12 @@ type Config struct {
 // MaxLoops caps model calls when a tool mode is on. Mode none ignores it.
 func DefaultConfig() Config {
 	return Config{
-		Async:     DriverConfig{Driver: "sqlite", DSN: "lorn-async.db"},
-		Memory:    DriverConfig{Driver: "sqlite", DSN: "lorn.db"},
-		Processor: ProcessorConfig{Driver: "none", Interval: "250ms"},
-		MaxLoops:  8,
+		Async:      DriverConfig{Driver: "sqlite", DSN: "lorn-async.db"},
+		Memory:     DriverConfig{Driver: "sqlite", DSN: "lorn.db"},
+		Processor:  ProcessorConfig{Driver: "none", Interval: "250ms"},
+		Compaction: CompactionConfig{Driver: "none"},
+		Usage:      UsageConfig{Driver: "none", Missing: "ignore", Fields: []string{"input", "output", "total"}},
+		MaxLoops:   8,
 		Turns: map[string]TurnSpec{
 			"agent": {Model: "echo", Steps: []string{"reply"}},
 		},
@@ -109,6 +115,18 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.MaxLoops == 0 {
 		cfg.MaxLoops = 8
+	}
+	if cfg.Compaction.Driver == "" {
+		cfg.Compaction.Driver = "none"
+	}
+	if cfg.Usage.Driver == "" {
+		cfg.Usage.Driver = "none"
+	}
+	if cfg.Usage.Missing == "" {
+		cfg.Usage.Missing = "ignore"
+	}
+	if len(cfg.Usage.Fields) == 0 {
+		cfg.Usage.Fields = []string{"input", "output", "total"}
 	}
 	cfg.Envelopes = mergeEnvelopes(BuiltinEnvelopes(), cfg.Envelopes)
 	return cfg, nil

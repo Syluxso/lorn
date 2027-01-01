@@ -25,18 +25,22 @@ func submitTurn(cmd *cobra.Command, _ []string) error {
 	}
 	maxLoops, _ := cmd.Flags().GetInt("max-loops")
 	toolMode, _ := cmd.Flags().GetString("tool-mode")
+	compaction, _ := cmd.Flags().GetString("compaction")
+	compactionLimit, _ := cmd.Flags().GetInt("compaction-limit")
+	usageDriver, _ := cmd.Flags().GetString("usage")
+	entityID, _ := cmd.Flags().GetString("entity")
 	trace, _ := cmd.Flags().GetBool("trace")
-	return runTurn(configPath, input, name, model, envelope, withContext, maxLoops, toolMode, trace)
+	return runTurn(configPath, input, name, model, envelope, withContext, maxLoops, toolMode, compaction, compactionLimit, usageDriver, entityID, trace)
 }
 
-func runTurn(configPath, input, name, model, envelope string, withContext *bool, maxLoops int, toolMode string, trace bool) error {
+func runTurn(configPath, input, name, model, envelope string, withContext *bool, maxLoops int, toolMode, compaction string, compactionLimit int, usageDriver, entityID string, trace bool) error {
 
 	rt, err := openRuntime(configPath)
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	id, err := rt.Submit(ctx, lorn.SubmitRequest{Turn: name, Input: input, Model: model, Envelope: envelope, Context: withContext, MaxLoops: maxLoops, ToolMode: toolMode})
+	id, err := rt.Submit(ctx, lorn.SubmitRequest{Turn: name, Input: input, Model: model, Envelope: envelope, Context: withContext, MaxLoops: maxLoops, ToolMode: toolMode, Compaction: compaction, CompactionLimit: compactionLimit, Usage: usageDriver, EntityID: entityID})
 	if err != nil {
 		return err
 	}
@@ -84,6 +88,10 @@ func init() {
 		cmd.Flags().String("context", "", "true or false; empty keeps the envelope default")
 		cmd.Flags().Int("max-loops", 0, "model-call cap when a tool mode is on; 0 keeps the config value")
 		cmd.Flags().String("tool-mode", "", "none, auto, required, sequential, or parallel")
+		cmd.Flags().String("compaction", "", "none, window, or a registered compactor")
+		cmd.Flags().Int("compaction-limit", 0, "message count that starts compaction; 0 keeps config")
+		cmd.Flags().String("usage", "", "none, provider, estimate, or a registered counter")
+		cmd.Flags().String("entity", "", "optional owner entity id")
 		cmd.Flags().Bool("trace", false, "print the internal run id")
 	}
 }

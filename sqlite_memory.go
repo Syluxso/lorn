@@ -44,17 +44,33 @@ CREATE TABLE IF NOT EXISTS steps (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     model TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    entity_id TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
     UNIQUE (turn_id, seq)
 )`)
-	return err
+	if err != nil {
+		return err
+	}
+	return addSQLiteColumns(ctx, m.db, "steps", []sqliteColumn{
+		{"user_id", "TEXT NOT NULL DEFAULT ''"},
+		{"entity_id", "TEXT NOT NULL DEFAULT ''"},
+		{"owner", "TEXT NOT NULL DEFAULT ''"},
+		{"input_tokens", "INTEGER NOT NULL DEFAULT 0"},
+		{"output_tokens", "INTEGER NOT NULL DEFAULT 0"},
+		{"total_tokens", "INTEGER NOT NULL DEFAULT 0"},
+	})
 }
 
 // AppendStep stores one step.
 func (m *SQLiteMemory) AppendStep(ctx context.Context, step StepRecord) error {
 	_, err := m.db.ExecContext(ctx, `
-INSERT INTO steps (id, turn_id, seq, name, role, content, model)
-VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		step.ID, step.TurnID, step.Seq, step.Name, step.Role, step.Content, step.Model)
+INSERT INTO steps (id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		step.ID, step.TurnID, step.Seq, step.Name, step.Role, step.Content, step.Model, step.UserID, step.EntityID, encodeOwner(step.Owner), step.Usage.Input, step.Usage.Output, step.Usage.Total)
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite step: %w", err)
 	}
@@ -64,7 +80,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 // Steps lists steps for one turn in order.
 func (m *SQLiteMemory) Steps(ctx context.Context, turnID string) ([]StepRecord, error) {
 	rows, err := m.db.QueryContext(ctx, `
-SELECT id, turn_id, seq, name, role, content, model
+SELECT id, turn_id, seq, name, role, content, model, user_id, entity_id, owner, input_tokens, output_tokens, total_tokens
 FROM steps WHERE turn_id = ? ORDER BY seq`, turnID)
 	if err != nil {
 		return nil, err
@@ -73,9 +89,11 @@ FROM steps WHERE turn_id = ? ORDER BY seq`, turnID)
 	var out []StepRecord
 	for rows.Next() {
 		var s StepRecord
-		if err := rows.Scan(&s.ID, &s.TurnID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model); err != nil {
+		var owner string
+		if err := rows.Scan(&s.ID, &s.TurnID, &s.Seq, &s.Name, &s.Role, &s.Content, &s.Model, &s.UserID, &s.EntityID, &owner, &s.Usage.Input, &s.Usage.Output, &s.Usage.Total); err != nil {
 			return nil, err
 		}
+		s.Owner = decodeOwner(owner)
 		out = append(out, s)
 	}
 	return out, rows.Err()
@@ -89,17 +107,24 @@ CREATE TABLE IF NOT EXISTS context_msgs (
     turn_name TEXT NOT NULL,
     seq INTEGER NOT NULL,
     role TEXT NOT NULL,
-    content TEXT NOT NULL
+    content TEXT NOT NULL,
+    tenant TEXT NOT NULL DEFAULT ''
 )`)
-	return err
+	if err != nil {
+		return err
+	}
+	return addSQLiteColumns(ctx, m.db, "context_msgs", []sqliteColumn{
+		{"tenant", "TEXT NOT NULL DEFAULT ''"},
+	})
 }
 
-// Prior returns earlier messages for the same turn name.
-func (m *SQLiteMemory) Prior(ctx context.Context, turnName, exceptTurnID string) ([]Message, error) {
+// Prior returns earlier messages for the same turn name and tenant.
+// An empty tenant is the single local scope.
+func (m *SQLiteMemory) Prior(ctx context.Context, tenant, turnName, exceptTurnID string) ([]Message, error) {
 	rows, err := m.db.QueryContext(ctx, `
 SELECT role, content FROM context_msgs
-WHERE turn_name = ? AND turn_id != ?
-ORDER BY id`, turnName, exceptTurnID)
+WHERE turn_name = ? AND turn_id != ? AND tenant = ?
+ORDER BY id`, turnName, exceptTurnID, tenant)
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +141,11 @@ ORDER BY id`, turnName, exceptTurnID)
 }
 
 // Remember stores messages for a later turn with context on.
-func (m *SQLiteMemory) Remember(ctx context.Context, turnName, turnID string, msgs []Message) error {
+func (m *SQLiteMemory) Remember(ctx context.Context, tenant, turnName, turnID string, msgs []Message) error {
 	for i, msg := range msgs {
 		if _, err := m.db.ExecContext(ctx, `
-INSERT INTO context_msgs (turn_id, turn_name, seq, role, content)
-VALUES (?, ?, ?, ?, ?)`, turnID, turnName, i, msg.Role, msg.Content); err != nil {
+INSERT INTO context_msgs (turn_id, turn_name, seq, role, content, tenant)
+VALUES (?, ?, ?, ?, ?, ?)`, turnID, turnName, i, msg.Role, msg.Content, tenant); err != nil {
 			return fmt.Errorf("lorn: sqlite context: %w", err)
 		}
 	}

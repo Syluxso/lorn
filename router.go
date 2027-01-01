@@ -109,6 +109,11 @@ func (c chatLLM) Complete(ctx context.Context, req Completion) (CompletionResult
 		return CompletionResult{}, err
 	}
 	var parsed struct {
+		Usage struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+			TotalTokens      int `json:"total_tokens"`
+		} `json:"usage"`
 		Choices []struct {
 			Message struct {
 				Content   string `json:"content"`
@@ -128,14 +133,15 @@ func (c chatLLM) Complete(ctx context.Context, req Completion) (CompletionResult
 		return CompletionResult{}, fmt.Errorf("lorn: model %s returned no choices", req.Model)
 	}
 	msg := parsed.Choices[0].Message
+	usage := Usage{Input: parsed.Usage.PromptTokens, Output: parsed.Usage.CompletionTokens, Total: parsed.Usage.TotalTokens}
 	if len(msg.ToolCalls) > 0 {
 		calls := make([]ToolCall, 0, len(msg.ToolCalls))
 		for _, call := range msg.ToolCalls {
 			calls = append(calls, ToolCall{Name: call.Function.Name, Arguments: decodeArgs(call.Function.Arguments)})
 		}
-		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model}, nil
+		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model, Usage: usage}, nil
 	}
-	return CompletionResult{Text: msg.Content, Model: req.Model}, nil
+	return CompletionResult{Text: msg.Content, Model: req.Model, Usage: usage}, nil
 }
 
 type claudeLLM struct {
@@ -179,6 +185,10 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 		return CompletionResult{}, err
 	}
 	var parsed struct {
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
 		Content []struct {
 			Type  string          `json:"type"`
 			Text  string          `json:"text"`
@@ -198,10 +208,14 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 			calls = append(calls, ToolCall{Name: block.Name, Arguments: decodeArgs(block.Input)})
 		}
 	}
-	if len(calls) > 0 {
-		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model}, nil
+	usage := Usage{Input: parsed.Usage.InputTokens, Output: parsed.Usage.OutputTokens}
+	if usage.Input != 0 || usage.Output != 0 {
+		usage.Total = usage.Input + usage.Output
 	}
-	return CompletionResult{Text: parsed.Content[0].Text, Model: req.Model}, nil
+	if len(calls) > 0 {
+		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model, Usage: usage}, nil
+	}
+	return CompletionResult{Text: parsed.Content[0].Text, Model: req.Model, Usage: usage}, nil
 }
 
 func openAITools(defs []ToolDef) []map[string]any {
