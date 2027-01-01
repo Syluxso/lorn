@@ -23,18 +23,19 @@ func submitTurn(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	maxLoops, _ := cmd.Flags().GetInt("max-loops")
 	trace, _ := cmd.Flags().GetBool("trace")
-	return runTurn(configPath, input, name, model, envelope, withContext, trace)
+	return runTurn(configPath, input, name, model, envelope, withContext, maxLoops, trace)
 }
 
-func runTurn(configPath, input, name, model, envelope string, withContext *bool, trace bool) error {
+func runTurn(configPath, input, name, model, envelope string, withContext *bool, maxLoops int, trace bool) error {
 
 	rt, err := openRuntime(configPath)
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	id, err := rt.Submit(ctx, lorn.SubmitRequest{Turn: name, Input: input, Model: model, Envelope: envelope, Context: withContext})
+	id, err := rt.Submit(ctx, lorn.SubmitRequest{Turn: name, Input: input, Model: model, Envelope: envelope, Context: withContext, MaxLoops: maxLoops})
 	if err != nil {
 		return err
 	}
@@ -80,6 +81,7 @@ func init() {
 		cmd.Flags().String("model", "", "optional model override for this turn")
 		cmd.Flags().String("envelope", "", "preset: chat, judge, servitor, or blind")
 		cmd.Flags().String("context", "", "true or false; empty keeps the envelope default")
+		cmd.Flags().Int("max-loops", 0, "tool follow-up limit; 0 keeps the config value")
 		cmd.Flags().Bool("trace", false, "print the internal run id")
 	}
 }

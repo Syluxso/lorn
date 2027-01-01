@@ -73,6 +73,7 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 						"model":    map[string]string{"type": "string"},
 						"envelope": map[string]string{"type": "string"},
 						"context":  map[string]string{"type": "boolean"},
+						"maxLoops": map[string]string{"type": "number"},
 					},
 					"required": []string{"input"},
 				},
@@ -90,7 +91,7 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 			return http.StatusUnauthorized, map[string]string{"error": err.Error()}
 		}
 		turnID, err := rt.Submit(ctx, SubmitRequest{
-			Turn: args.Turn, Input: args.Input, Model: args.Model, Envelope: args.Envelope, Context: args.Context, Identity: id,
+			Turn: args.Turn, Input: args.Input, Model: args.Model, Envelope: args.Envelope, Context: args.Context, MaxLoops: args.MaxLoops, Identity: id,
 		})
 		if err != nil {
 			return http.StatusBadRequest, map[string]string{"error": err.Error()}

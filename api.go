@@ -14,6 +14,7 @@ type turnBody struct {
 	Model    string `json:"model"`
 	Envelope string `json:"envelope"`
 	Context  *bool  `json:"context"`
+	MaxLoops int    `json:"maxLoops"`
 }
 
 // Handler is the HTTP API. It uses the same Runtime as the CLI and MCP server.
@@ -32,7 +33,7 @@ func Handler(rt *Runtime) http.Handler {
 			return
 		}
 		turnID, err := rt.Submit(r.Context(), SubmitRequest{
-			Turn: body.Turn, Input: body.Input, Model: body.Model, Envelope: body.Envelope, Context: body.Context, Identity: id,
+			Turn: body.Turn, Input: body.Input, Model: body.Model, Envelope: body.Envelope, Context: body.Context, MaxLoops: body.MaxLoops, Identity: id,
 		})
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)

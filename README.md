@@ -12,6 +12,8 @@ A **turn** is what you submit. A **step** is one model call in that turn. A **ru
 4. Memory stores each step. SQLite is the default (`lorn.db`).
 5. The run status becomes `completed` or `failed`.
 
+`maxLoops` is `1` by default. That is one model pass for each named step. A value above `1` lets the last step call registered tools and call the model again. The per-turn value wins. `0` keeps the config value.
+
 `lorn turn`, `lorn serve`, and `lorn mcp` call `Drain` after submit because that command asked for the result. The long-running processor is not part of those commands.
 
 Model for a step, first non-empty wins: submit `--model` / JSON `model`, then the step `model`, then the turn `model`, then `echo`.
@@ -43,10 +45,12 @@ memory:
 processor:
   driver: none            # none | poll | a runtime.Register name
   interval: 250ms         # sleep after an empty database claim
+maxLoops: 1               # 1 is one model pass. 2 or more follows tool calls
 turns:
   agent:
     model: echo
     steps: [reply]
+    maxLoops: 0           # 0 uses the config value
 steps:
   reply:
     model: ""             # empty inherits the turn model
@@ -118,7 +122,46 @@ b35964c2-b87c-4405-81c6-306685b80e34 completed
 1 echo {"rejected":true,"reason":"model output is not tool calls"}
 ```
 
-A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. A model that returns `{"tool_calls":[{"name":"card.claim","arguments":{"id":"1"}}]}` is stored as that JSON. A tool name outside the envelope `tools` list is rejected.
+A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. A model that returns `{"tool_calls":[{"name":"card.claim","arguments":{"id":"1"}}]}` is stored as that JSON. On the servitor envelope, a tool name outside `tools` is rejected before any tool runs.
+
+## Tools
+
+Tools are optional. Nothing is registered at `Open`. Zero tools still completes the turn.
+
+```go
+lorn.RegisterTool(lorn.EchoTool{}) // name echo_args; returns the arguments as JSON
+lorn.RegisterBasicTools()          // registers EchoTool only
+```
+
+`RegisterTool` replaces the same name. `UnregisterTool` removes one. Call these before the turn runs.
+
+The model asks for a tool by returning JSON:
+
+```json
+{"tool_calls":[{"name":"echo_args","arguments":{"x":1}}]}
+```
+
+The loop calls that tool only when `maxLoops` is greater than `1`, and only after the last named step. Each result is a step with role `tool`. The step name is the tool name. The content is JSON: `{"result":"..."}` or `{"error":"..."}`. A context-true turn stores that message. The next model call in the same turn sees it.
+
+An empty envelope `tools` list allows every registered tool. A non-empty list is the allow list. A missing tool, a denied tool, or a `Call` error is a tool step. The turn still completes.
+
+`Runtime.Loop` is `DefaultLoop` after `Open`. A nil loop uses `DefaultLoop`. Embed `DefaultLoop` to keep `executeSteps`, or replace `Loop` and call `Finish` when the run ends.
+
+```go
+type mine struct{ lorn.DefaultLoop }
+
+func (m mine) Run(ctx context.Context, rt *lorn.Runtime, rec lorn.RunRecord) error {
+    return m.DefaultLoop.Run(ctx, rt, rec)
+}
+```
+
+```go
+type stop struct{}
+
+func (stop) Run(ctx context.Context, rt *lorn.Runtime, rec lorn.RunRecord) error {
+    return rt.Finish(ctx, rec.ID, "completed", "")
+}
+```
 
 ```yaml
 turns:
@@ -191,7 +234,7 @@ From this repo. Errors print `error: ...` on stderr and the process exits non-ze
 ```sh
 go run ./cmd/lorn --version
 go run ./cmd/lorn turn --input "hello"
-go run ./cmd/lorn turn --config lorn.yaml --turn agent --model echo-override --input "hello" --trace
+go run ./cmd/lorn turn --config lorn.yaml --turn agent --model echo-override --input "hello" --max-loops 2 --trace
 go run ./cmd/lorn run --input "hello"    # same command as turn
 go run ./cmd/lorn serve --addr :8080 --config lorn.yaml
 go run ./cmd/lorn mcp --config lorn.yaml
@@ -207,6 +250,7 @@ go run ./cmd/lorn process --config lorn.yaml
 | `--model` | `turn`, `run` | empty | Model override for this turn. |
 | `--envelope` | `turn`, `run` | empty | `chat`, `judge`, `servitor`, or `blind`. |
 | `--context` | `turn`, `run` | empty | `true` or `false`. Empty keeps the envelope default. |
+| `--max-loops` | `turn`, `run` | `0` | Tool follow-up limit for this turn. `0` keeps the config value. |
 | `--trace` | `turn`, `run` | false | Also print the run id. |
 | `--addr` | `serve` | `:8080` | Listen address. |
 
@@ -250,7 +294,7 @@ run 9e859b8a-24ae-44af-8dd7-c71d0937b344
 {"status":"UP"}
 ```
 
-`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`. The last three are optional.
+`POST /v1/turns` submits, drains, and returns the turn. Body fields: `turn` (default `agent`), `input`, `model`, `envelope`, `context`, `maxLoops`. `maxLoops` `0` or omitted keeps the config value.
 
 Request:
 
@@ -311,10 +355,10 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"context":{"type":"boolean"},"envelope":{"type":"string"},"input":{"type":"string"},"model":{"type":"string"},"turn":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn turn.","inputSchema":{"properties":{"context":{"type":"boolean"},"envelope":{"type":"string"},"input":{"type":"string"},"maxLoops":{"type":"number"},"model":{"type":"string"},"turn":{"type":"string"}},"required":["input"],"type":"object"},"name":"lorn_turn"}]}}
 ```
 
-`input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call.
+`input` is required. `turn` defaults to `agent`. `model` overrides the turn for this call. `maxLoops` `0` or omitted keeps the config value.
 
 Request `tools/call`:
 
@@ -373,7 +417,7 @@ Ids in examples are real outputs. Each call mints new UUIDs.
 ```go
 cfg, _ := lorn.LoadConfig("lorn.yaml") // "" uses defaults
 rt, _ := lorn.Open(ctx, cfg, nil)       // nil LLM uses the config router
-id, _ := rt.Submit(ctx, lorn.SubmitRequest{Turn: "agent", Input: "hello", Model: ""})
+id, _ := rt.Submit(ctx, lorn.SubmitRequest{Turn: "agent", Input: "hello", Model: "", MaxLoops: 2})
 _ = rt.Drain(ctx)
 turn, _ := rt.Get(ctx, id)   // public turn and steps
 tr, _ := rt.Trace(ctx, id)   // internal run

@@ -36,17 +36,17 @@ func maxLoopsFor(cfg *Config, rec RunRecord) int {
 	return 1
 }
 
-// parseToolCalls extracts tool calls from model text when present.
-// Returns nil when the text is not a tool-call payload.
-func parseToolCalls(text string) []struct {
+// ToolCall is one request from the model.
+type ToolCall struct {
 	Name      string         `json:"name"`
 	Arguments map[string]any `json:"arguments"`
-} {
+}
+
+// parseToolCalls extracts tool calls from model text when present.
+// Returns nil when the text is not a tool-call payload.
+func parseToolCalls(text string) []ToolCall {
 	var probe struct {
-		ToolCalls []struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-		} `json:"tool_calls"`
+		ToolCalls []ToolCall `json:"tool_calls"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &probe); err != nil {
 		return nil
@@ -57,28 +57,36 @@ func parseToolCalls(text string) []struct {
 	return probe.ToolCalls
 }
 
-// callTools runs each allowed, registered tool and returns result messages.
-func callTools(ctx context.Context, calls []struct {
-	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments"`
-}, allow []string) []Message {
-	var out []Message
+// callTools runs each allowed, registered tool and returns one result per call.
+func callTools(ctx context.Context, calls []ToolCall, allow []string) []ToolCall {
+	var out []ToolCall
 	for _, c := range calls {
-		if len(allow) > 0 && !contains(allow, c.Name) {
-			out = append(out, Message{Role: "tool", Content: fmt.Sprintf("tool %s is not allowed", c.Name)})
-			continue
+		res := ToolCall{Name: c.Name}
+		switch {
+		case len(allow) > 0 && !contains(allow, c.Name):
+			res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not allowed", c.Name)}
+		default:
+			t, ok := lookupTool(c.Name)
+			if !ok {
+				res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not registered", c.Name)}
+				break
+			}
+			text, err := t.Call(ctx, c.Arguments)
+			if err != nil {
+				res.Arguments = map[string]any{"error": err.Error()}
+				break
+			}
+			res.Arguments = map[string]any{"result": text}
 		}
-		t, ok := lookupTool(c.Name)
-		if !ok {
-			out = append(out, Message{Role: "tool", Content: fmt.Sprintf("tool %s is not registered", c.Name)})
-			continue
-		}
-		res, err := t.Call(ctx, c.Arguments)
-		if err != nil {
-			out = append(out, Message{Role: "tool", Content: err.Error()})
-			continue
-		}
-		out = append(out, Message{Role: "tool", Content: res})
+		out = append(out, res)
 	}
 	return out
+}
+
+func toolResultText(c ToolCall) string {
+	raw, err := json.Marshal(c.Arguments)
+	if err != nil {
+		return err.Error()
+	}
+	return string(raw)
 }

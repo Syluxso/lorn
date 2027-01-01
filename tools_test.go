@@ -6,15 +6,15 @@ import (
 )
 
 func TestToolRegistry(t *testing.T) {
-	UnregisterTool("echo")
+	UnregisterTool("echo_args")
 	RegisterBasicTools()
-	defer UnregisterTool("echo")
+	defer UnregisterTool("echo_args")
 
-	t, ok := lookupTool("echo")
+	tool, ok := lookupTool("echo_args")
 	if !ok {
 		t.Fatal("expected echo tool")
 	}
-	out, err := t.Call(context.Background(), map[string]any{"x": 1})
+	out, err := tool.Call(context.Background(), map[string]any{"x": 1})
 	if err != nil {
 		t.Fatal(err)
 	}

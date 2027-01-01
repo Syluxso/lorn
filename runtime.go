@@ -213,6 +213,12 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 	return loop.Run(ctx, rt, rec)
 }
 
+// Finish marks the run completed or failed.
+// A replacement Loop calls this when it ends the turn.
+func (rt *Runtime) Finish(ctx context.Context, id, status, errText string) error {
+	return rt.async.Complete(ctx, id, status, errText)
+}
+
 // executeSteps is the default single-pass (or limited multi-pass) implementation.
 // Called by DefaultLoop. Custom loops may call it or ignore it.
 func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
@@ -287,8 +293,26 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 			calls := parseToolCalls(text)
 			loops := 1
 			for len(calls) > 0 && loops < maxLoops {
-				toolMsgs := callTools(ctx, calls, env.Tools)
-				messages = append(messages, toolMsgs...)
+				for _, res := range callTools(ctx, calls, env.Tools) {
+					content := toolResultText(res)
+					msg := Message{Role: "tool", Content: content}
+					messages = append(messages, msg)
+					if withContext {
+						remembered = append(remembered, msg)
+					}
+					if err := rt.mem.AppendStep(ctx, StepRecord{
+						ID:      uuid.NewString(),
+						TurnID:  rec.ID,
+						Seq:     seq,
+						Name:    res.Name,
+						Role:    "tool",
+						Content: content,
+						Model:   model,
+					}); err != nil {
+						return err
+					}
+					seq++
+				}
 				out, err = rt.llm.Complete(ctx, Completion{Model: model, Messages: messages})
 				if err != nil {
 					return err

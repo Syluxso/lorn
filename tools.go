@@ -49,7 +49,7 @@ func lookupTool(name string) (Tool, bool) {
 // Register it only if you want a starter tool; zero tools still works.
 type EchoTool struct{}
 
-func (EchoTool) Name() string        { return "echo" }
+func (EchoTool) Name() string        { return "echo_args" }
 func (EchoTool) Description() string { return "Returns the arguments as JSON." }
 
 func (EchoTool) Call(_ context.Context, args map[string]any) (string, error) {
