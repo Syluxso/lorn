@@ -16,7 +16,7 @@ A **turn** is what you submit. A **step** is one model call in that turn. A **ru
 
 `lorn turn`, `lorn serve`, and `lorn mcp` call `Drain` after submit because that command asked for the result. The long-running processor is not part of those commands.
 
-Model for a step, first non-empty wins: submit `--model` / JSON `model`, then the step `model`, then the turn `model`, then `echo`.
+Model for a step, first non-empty wins: submit `--model` / JSON `model`, then the step `model`, then the turn `model`, then the envelope `model`, then `echo`.
 
 An unknown model name uses echo. The step still records the name you sent. A driver name that is not registered returns `lorn: unknown model driver "..."`.
 
@@ -94,7 +94,7 @@ Built-ins:
 | `servitor` | false | Double gate from the Servitor protocol. Input must be `servitor.v1`. Output must be `tool_calls` or `rejected`. |
 | `blind` | false | The model text. Current input only. |
 
-No envelope means context true and no system text. `context` omitted in JSON means true. `false` is shown. A later turn with context true sees user and assistant messages from earlier context-true turns of the same turn name. Context false does not read or write that history.
+No envelope means context true and no system text. `context` omitted in JSON means true. `false` is shown. A later turn with context true sees the user, assistant, and tool messages from earlier context-true turns of the same turn name. Context false does not read or write that history.
 
 ```sh
 lorn turn --envelope chat --input "one"
@@ -123,7 +123,7 @@ b35964c2-b87c-4405-81c6-306685b80e34 completed
 1 echo {"rejected":true,"reason":"model output is not tool calls"}
 ```
 
-A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. A model that returns `{"tool_calls":[{"name":"card.claim","arguments":{"id":"1"}}]}` is stored as that JSON. On the servitor envelope, a tool name outside `tools` is rejected before any tool runs.
+A model that returns `{"verdict":"pass","reason":"ok"}` is stored as that JSON. A model that returns `{"tool_calls":[{"name":"card.claim","arguments":{"id":"1"}}]}` is stored as that JSON. The servitor envelope checks that shape. A tool name outside its `tools` list is rejected in the stored text. Servitor does not call a registered tool unless `toolMode` is not `none`.
 
 ## Tools
 
@@ -159,6 +159,26 @@ The model asks for a tool with this text. Live drivers also accept native tool-c
 | `parallel` | Same as `auto`, but the calls in one reply run together. Results stay in request order. |
 
 The tool path runs on the last named step. It stops when the model returns no tool calls, or when model calls reach `maxLoops`. `maxLoops` `1` still sends the definitions. It does not run a follow-up call, so it does not execute tools.
+
+`lorn turn --tool-mode auto --input hello` with the echo model prints the input. Echo does not emit a tool call, so no tool runs:
+
+```text
+3cd566f3-8177-4de0-8e73-58a2317919cd completed
+1 echo hello
+```
+
+This library run registers `echo_args`. The model is a stub. The first reply is one tool call. The second reply is the final text. `toolMode` is `auto`. `maxLoops` is `4`. Context is false. The CLI prints `seq`, model, and content. It does not print the step name. The JSON step `name` is `echo_args` on the tool step.
+
+```text
+76aa88a5-df8f-4354-93a6-20bd8d279063 completed
+1 echo {"tool_calls":[{"name":"echo_args","arguments":{"x":1}}]}
+2 echo {"result":"{\"x\":1}"}
+3 echo sum is 2
+```
+
+```json
+{"turn":{"id":"76aa88a5-df8f-4354-93a6-20bd8d279063","name":"agent","status":"completed","input":"sum","context":false,"steps":[{"id":"311b8714-76a3-4753-880e-5f28981fa9ea","seq":1,"name":"reply","role":"assistant","content":"{\"tool_calls\":[{\"name\":\"echo_args\",\"arguments\":{\"x\":1}}]}","model":"echo"},{"id":"2b8b59d6-0a38-4945-8e8c-2695b0dd1adb","seq":2,"name":"echo_args","role":"tool","content":"{\"result\":\"{\\\"x\\\":1}\"}","model":"echo"},{"id":"dbfe7805-43c4-460c-9f56-c9f018a25cdb","seq":3,"name":"reply","role":"assistant","content":"sum is 2","model":"echo"}]}}
+```
 
 Each result is a step with role `tool`. The step name is the tool name. The content is JSON: `{"result":"..."}` or `{"error":"..."}`. A context-true turn stores that message. The next model call in the same turn sees it.
 
