@@ -20,3 +20,11 @@ var ErrForbidden = errors.New("lorn: forbidden")
 // ErrLeaseLost means this worker no longer owns the run.
 // It must not write a step or finish the run.
 var ErrLeaseLost = errors.New("lorn: lease lost")
+
+// ErrCancelled means the invocation was cancelled. A worker stops at the next step boundary.
+// HTTP maps it to 409.
+var ErrCancelled = errors.New("lorn: invocation cancelled")
+
+// ErrFinished means the invocation already ended, so it cannot be cancelled.
+// HTTP maps it to 409.
+var ErrFinished = errors.New("lorn: invocation already finished")

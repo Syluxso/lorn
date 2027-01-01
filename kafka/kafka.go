@@ -4,15 +4,17 @@
 //
 //	import _ "github.com/Syluxso/lorn/kafka"
 //
-// The topic carries only a signed run id. Run status lives in a shared SQLite store
-// (async.dsn), so processes on one machine share it. LORN_QUEUE_KEY is required.
+// The topic carries only a signed run id. Run status lives in a shared store:
+// SQLite (async.dsn is a file) for processes on one machine, or Postgres
+// (async.store: postgres, async.dsn a postgres URL) for workers on several hosts.
+// LORN_QUEUE_KEY is required.
 package kafka
 
 import (
 	"context"
 
 	"github.com/Syluxso/lorn/core"
-	"github.com/Syluxso/lorn/sqlite"
+	"github.com/Syluxso/lorn/internal/runsql"
 )
 
 func init() {
@@ -22,7 +24,7 @@ func init() {
 }
 
 // Store returns the shared run store, for tests.
-func (k *Queue) Store() *sqlite.Async { return k.store }
+func (k *Queue) Store() *runsql.Store { return k.store }
 
 var (
 	_ core.Async        = (*Queue)(nil)
@@ -34,4 +36,5 @@ var (
 	_ core.TreeCharger  = (*Queue)(nil)
 	_ core.ChildCounter = (*Queue)(nil)
 	_ core.FenceSaver   = (*Queue)(nil)
+	_ core.Canceler     = (*Queue)(nil)
 )

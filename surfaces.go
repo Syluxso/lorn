@@ -10,12 +10,14 @@ import (
 )
 
 // HTTPHandler is the HTTP API on this runtime: POST /v1/invocations,
-// GET /v1/invocations/{id}, GET /v1/invocations/{id}/trace, and GET /healthz.
+// GET /v1/invocations/{id}, GET /v1/invocations/{id}/trace, POST /v1/invocations/{id}/cancel,
+// GET /v1/conversations, GET, PATCH and DELETE /v1/conversations/{id}, and GET /healthz.
 // Mount it on your own server, under a prefix with http.StripPrefix if you like.
 // Requests are identified by rt.Auth. A nil Auth accepts every request with an empty identity.
 func (rt *Runtime) HTTPHandler() http.Handler { return httpapi.Handler(service{rt}) }
 
-// MCPHandler is the MCP endpoint over HTTP, with one tool: lorn_invocation.
+// MCPHandler is the MCP endpoint over HTTP, with the tools lorn_invocation, lorn_cancel,
+// lorn_conversations, lorn_conversation_rename and lorn_conversation_delete.
 func (rt *Runtime) MCPHandler() http.Handler { return mcp.Handler(service{rt}, Version) }
 
 // ServeMCP speaks MCP on in and out, one JSON object per message, until in ends.
@@ -79,6 +81,26 @@ func (s service) Get(ctx context.Context, scope Scope, id string) (Invocation, e
 
 func (s service) Trace(ctx context.Context, scope Scope, id string) (Trace, error) {
 	return s.rt.Trace(ctx, scope, id)
+}
+
+func (s service) Cancel(ctx context.Context, scope Scope, id string) error {
+	return s.rt.Cancel(ctx, scope, id)
+}
+
+func (s service) Conversations(ctx context.Context, scope Scope) ([]Conversation, error) {
+	return s.rt.Conversations(ctx, scope)
+}
+
+func (s service) Conversation(ctx context.Context, scope Scope, id string) (Conversation, error) {
+	return s.rt.Conversation(ctx, scope, id)
+}
+
+func (s service) RenameConversation(ctx context.Context, scope Scope, id, title string) error {
+	return s.rt.RenameConversation(ctx, scope, id, title)
+}
+
+func (s service) DeleteConversation(ctx context.Context, scope Scope, id string) error {
+	return s.rt.DeleteConversation(ctx, scope, id)
 }
 
 func (s service) Identify(ctx context.Context, authorization string) (Identity, error) {

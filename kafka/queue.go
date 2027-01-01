@@ -14,6 +14,8 @@ import (
 
 	"github.com/Syluxso/lorn/core"
 	"github.com/Syluxso/lorn/internal/codec"
+	"github.com/Syluxso/lorn/internal/runsql"
+	"github.com/Syluxso/lorn/postgres"
 	"github.com/Syluxso/lorn/sqlite"
 )
 
@@ -26,7 +28,7 @@ const (
 // Get reads that store, so another process can see the run.
 type Queue struct {
 	cl    *kgo.Client
-	store *sqlite.Async
+	store *runsql.Store
 	topic string
 	key   []byte
 	mu    sync.Mutex
@@ -40,7 +42,9 @@ type kafkaMsg struct {
 
 // Open connects to the brokers in cfg. Brokers and LORN_QUEUE_KEY are required.
 // Topic defaults to lorn.runs. Group defaults to lorn.
-// cfg.DSN is the shared run store. Empty uses lorn-async.db.
+// cfg.DSN is the shared run store. cfg.Store picks sqlite or postgres; empty picks
+// postgres for a postgres URL. A SQLite store only works for processes on one machine;
+// use postgres to run workers on several hosts.
 func Open(ctx context.Context, cfg core.DriverConfig) (*Queue, error) {
 	brokers := splitBrokers(cfg.Brokers)
 	if len(brokers) == 0 {
@@ -58,11 +62,7 @@ func Open(ctx context.Context, cfg core.DriverConfig) (*Queue, error) {
 	if group == "" {
 		group = defaultKafkaGroup
 	}
-	dsn := strings.TrimSpace(cfg.DSN)
-	if dsn == "" {
-		dsn = "lorn-async.db"
-	}
-	store, err := sqlite.OpenAsync(ctx, dsn)
+	store, err := openStore(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +87,45 @@ func Open(ctx context.Context, cfg core.DriverConfig) (*Queue, error) {
 		key:   []byte(key),
 		held:  map[string]*kgo.Record{},
 	}, nil
+}
+
+// StoreKind reports which shared run store cfg selects: sqlite or postgres.
+func StoreKind(cfg core.DriverConfig) string {
+	kind := strings.ToLower(strings.TrimSpace(cfg.Store))
+	if kind != "" {
+		return kind
+	}
+	dsn := strings.ToLower(strings.TrimSpace(cfg.DSN))
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		return "postgres"
+	}
+	return "sqlite"
+}
+
+func openStore(ctx context.Context, cfg core.DriverConfig) (*runsql.Store, error) {
+	dsn := strings.TrimSpace(cfg.DSN)
+	switch StoreKind(cfg) {
+	case "postgres":
+		if dsn == "" {
+			return nil, fmt.Errorf("lorn: kafka postgres store needs a dsn")
+		}
+		a, err := postgres.OpenAsync(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		return a.Store, nil
+	case "sqlite":
+		if dsn == "" {
+			dsn = "lorn-async.db"
+		}
+		a, err := sqlite.OpenAsync(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		return a.Store, nil
+	default:
+		return nil, fmt.Errorf("lorn: kafka store %q: use sqlite or postgres", cfg.Store)
+	}
 }
 
 // Close closes the Kafka client and the shared run store.
@@ -158,7 +197,7 @@ func (k *Queue) Claim(ctx context.Context) (core.RunRecord, error) {
 			_ = k.deadLetter(ctx, rec, "lorn: kafka claim: bad signature")
 			continue
 		}
-		if run.Status == "completed" || run.Status == "failed" {
+		if run.Status == "completed" || run.Status == "failed" || run.Status == "cancelled" {
 			_ = k.cl.CommitRecords(ctx, rec)
 			continue
 		}
@@ -194,6 +233,9 @@ func (k *Queue) deadLetter(ctx context.Context, rec *kgo.Record, reason string) 
 // Complete stores the terminal status and commits the claimed record.
 func (k *Queue) Complete(ctx context.Context, id, status, errText string) error {
 	if err := k.store.Complete(ctx, id, status, errText); err != nil {
+		if errors.Is(err, core.ErrCancelled) {
+			k.release(ctx, id)
+		}
 		return err
 	}
 	k.mu.Lock()
@@ -208,6 +250,20 @@ func (k *Queue) Complete(ctx context.Context, id, status, errText string) error 
 	}
 	return nil
 }
+
+// release commits the held message for a run that ended without Complete, such as a cancelled one.
+func (k *Queue) release(ctx context.Context, id string) {
+	k.mu.Lock()
+	msg := k.held[id]
+	delete(k.held, id)
+	k.mu.Unlock()
+	if msg != nil {
+		_ = k.cl.CommitRecords(ctx, msg)
+	}
+}
+
+// Release commits the held message for id. The runtime calls it when a run ends cancelled.
+func (k *Queue) Release(ctx context.Context, id string) { k.release(ctx, id) }
 
 func (k *Queue) SaveUsage(ctx context.Context, id string, usage core.Usage) error {
 	return k.store.SaveUsage(ctx, id, usage)
@@ -245,17 +301,15 @@ func (k *Queue) Guard(ctx context.Context, id string) error {
 	return k.store.Guard(ctx, id)
 }
 
+// Cancel cancels the run and its children in the shared store.
+// A worker holding the message stops at its next step and commits it.
+func (k *Queue) Cancel(ctx context.Context, id string) ([]string, error) {
+	return k.store.Cancel(ctx, id)
+}
+
 func (k *Queue) hasQueued(ctx context.Context) bool {
-	rows, err := k.store.Find(ctx, core.Scope{}, core.OwnerQuery{})
-	if err != nil {
-		return false
-	}
-	for _, rec := range rows {
-		if rec.Status == "queued" {
-			return true
-		}
-	}
-	return false
+	ok, err := k.store.HasQueued(ctx)
+	return err == nil && ok
 }
 
 func firstKafkaRecord(fetches kgo.Fetches) (*kgo.Record, error) {

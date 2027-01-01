@@ -12,6 +12,9 @@ import (
 
 func init() {
 	core.RegisterCompression("window", func(limit int) core.Compactor { return Window{Limit: limit} })
+	// The runtime runs "summary" itself, because it needs the model and the store.
+	// This fallback only serves a custom loop that calls Apply directly: it keeps a window.
+	core.RegisterCompression("summary", func(limit int) core.Compactor { return Window{Limit: limit} })
 }
 
 // Window keeps the last Limit messages.

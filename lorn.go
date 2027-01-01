@@ -43,8 +43,13 @@ type (
 	Memory       = core.Memory
 	ContextStore = core.ContextStore
 	AsyncOpener  = core.AsyncOpener
-	MemoryOpener = core.MemoryOpener
-	DriverConfig = core.DriverConfig
+
+	Canceler          = core.Canceler
+	StepFencer        = core.StepFencer
+	ConversationStore = core.ConversationStore
+	SummaryStore      = core.SummaryStore
+	MemoryOpener      = core.MemoryOpener
+	DriverConfig      = core.DriverConfig
 )
 
 // Models and tools.
@@ -70,6 +75,22 @@ type (
 	Exec              = core.Exec
 )
 
+// Progress and conversations.
+type (
+	Event        = core.Event
+	ProgressFunc = core.ProgressFunc
+	TitleFunc    = core.TitleFunc
+	TitleRequest = core.TitleRequest
+	Conversation = core.Conversation
+)
+
+// Event kinds.
+const (
+	EventStatus = core.EventStatus
+	EventStep   = core.EventStep
+	EventUsage  = core.EventUsage
+)
+
 // Config.
 type (
 	Config            = core.Config
@@ -82,6 +103,8 @@ type (
 	UsageConfig       = core.UsageConfig
 	Mode              = core.Mode
 	ChildrenConfig    = core.ChildrenConfig
+
+	ConversationsConfig = core.ConversationsConfig
 )
 
 // Errors.
@@ -91,6 +114,8 @@ var (
 	ErrUnauthenticated = core.ErrUnauthenticated
 	ErrForbidden       = core.ErrForbidden
 	ErrLeaseLost       = core.ErrLeaseLost
+	ErrCancelled       = core.ErrCancelled
+	ErrFinished        = core.ErrFinished
 )
 
 // Registries and hooks.

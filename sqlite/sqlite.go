@@ -31,9 +31,6 @@ func dsnOr(dsn, fallback string) string {
 	return dsn
 }
 
-// DB returns the queue's database handle, for migrations and tests.
-func (s *Async) DB() *sql.DB { return s.db }
-
 // DB returns the store's database handle, for migrations and tests.
 func (m *Memory) DB() *sql.DB { return m.db }
 
@@ -47,6 +44,10 @@ var (
 	_ core.TreeCharger  = (*Async)(nil)
 	_ core.ChildCounter = (*Async)(nil)
 	_ core.FenceSaver   = (*Async)(nil)
+	_ core.Canceler     = (*Async)(nil)
 	_ core.Memory       = (*Memory)(nil)
-	_ core.ContextStore = (*Memory)(nil)
+	_ core.ContextStore      = (*Memory)(nil)
+	_ core.StepFencer        = (*Memory)(nil)
+	_ core.ConversationStore = (*Memory)(nil)
+	_ core.SummaryStore      = (*Memory)(nil)
 )

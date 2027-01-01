@@ -78,6 +78,9 @@ type DriverConfig struct {
 	Brokers string `yaml:"brokers"`
 	Topic   string `yaml:"topic"`
 	Group   string `yaml:"group"`
+	// Store is the Kafka driver's shared run store: sqlite or postgres.
+	// Empty picks postgres when DSN is a postgres URL, otherwise sqlite.
+	Store string `yaml:"store"`
 }
 
 // AsyncOpener builds an async driver from config.

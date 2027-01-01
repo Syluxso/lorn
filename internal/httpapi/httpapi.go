@@ -19,6 +19,11 @@ type Service interface {
 	Await(ctx context.Context, scope core.Scope, id string) error
 	Get(ctx context.Context, scope core.Scope, id string) (core.Invocation, error)
 	Trace(ctx context.Context, scope core.Scope, id string) (core.Trace, error)
+	Cancel(ctx context.Context, scope core.Scope, id string) error
+	Conversations(ctx context.Context, scope core.Scope) ([]core.Conversation, error)
+	Conversation(ctx context.Context, scope core.Scope, id string) (core.Conversation, error)
+	RenameConversation(ctx context.Context, scope core.Scope, id, title string) error
+	DeleteConversation(ctx context.Context, scope core.Scope, id string) error
 	// Identify asks the host's Auth. With no Auth it returns an empty identity.
 	Identify(ctx context.Context, authorization string) (core.Identity, error)
 	// AuthOn reports that the host set an Auth.
@@ -91,7 +96,11 @@ func Handler(svc Service) http.Handler {
 			return
 		}
 		if err := svc.Await(r.Context(), scope, invID); err != nil {
-			WriteErr(w, http.StatusBadGateway, err)
+			status := http.StatusBadGateway
+			if errors.Is(err, core.ErrCancelled) {
+				status = http.StatusConflict
+			}
+			WriteErr(w, status, err)
 			return
 		}
 		inv, err := svc.Get(r.Context(), scope, invID)
@@ -126,6 +135,78 @@ func Handler(svc Service) http.Handler {
 			return
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{"invocation": inv})
+	})
+	mux.HandleFunc("POST /v1/invocations/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := callerScope(w, r, svc)
+		if !ok {
+			return
+		}
+		if err := svc.Cancel(r.Context(), scope, r.PathValue("id")); err != nil {
+			WriteErr(w, ErrStatus(err), err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id"), "status": "cancelled"})
+	})
+	mux.HandleFunc("GET /v1/conversations", func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := callerScope(w, r, svc)
+		if !ok {
+			return
+		}
+		list, err := svc.Conversations(r.Context(), scope)
+		if err != nil {
+			WriteErr(w, ErrStatus(err), err)
+			return
+		}
+		if list == nil {
+			list = []core.Conversation{}
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{"conversations": list})
+	})
+	mux.HandleFunc("GET /v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := callerScope(w, r, svc)
+		if !ok {
+			return
+		}
+		c, err := svc.Conversation(r.Context(), scope, r.PathValue("id"))
+		if err != nil {
+			WriteErr(w, ErrStatus(err), err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{"conversation": c})
+	})
+	mux.HandleFunc("PATCH /v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Title string `json:"title"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			WriteErr(w, http.StatusBadRequest, err)
+			return
+		}
+		scope, ok := callerScope(w, r, svc)
+		if !ok {
+			return
+		}
+		if err := svc.RenameConversation(r.Context(), scope, r.PathValue("id"), body.Title); err != nil {
+			WriteErr(w, ErrStatus(err), err)
+			return
+		}
+		c, err := svc.Conversation(r.Context(), scope, r.PathValue("id"))
+		if err != nil {
+			WriteErr(w, ErrStatus(err), err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{"conversation": c})
+	})
+	mux.HandleFunc("DELETE /v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := callerScope(w, r, svc)
+		if !ok {
+			return
+		}
+		if err := svc.DeleteConversation(r.Context(), scope, r.PathValue("id")); err != nil {
+			WriteErr(w, ErrStatus(err), err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusOK, map[string]string{"status": "UP"})
@@ -172,6 +253,29 @@ func MaxBytes(cfg core.HTTPConfig) int64 {
 func tooLarge(err error) bool {
 	var maxErr *http.MaxBytesError
 	return errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large")
+}
+
+func callerScope(w http.ResponseWriter, r *http.Request, svc Service) (core.Scope, bool) {
+	id, err := svc.Identify(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		WriteErr(w, AuthStatus(err), err)
+		return core.Scope{}, false
+	}
+	return svc.CallerScope(id), true
+}
+
+// ErrStatus maps a runtime error to 404, 409, 401, 403, or 500.
+func ErrStatus(err error) int {
+	switch {
+	case errors.Is(err, core.ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, core.ErrFinished), errors.Is(err, core.ErrCancelled):
+		return http.StatusConflict
+	case errors.Is(err, core.ErrUnauthenticated), errors.Is(err, core.ErrForbidden):
+		return AuthStatus(err)
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 // AuthStatus maps an Auth error to 401, 403, or 500.

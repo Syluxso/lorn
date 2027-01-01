@@ -84,6 +84,8 @@ log.Fatal(srv.ListenAndServe())
 | Token counting | `lorn.RegisterUsage` |
 | The long-running queue processor | `lorn.RegisterProcessor` |
 | The loop itself | `rt.Loop` |
+| Live progress: every status change, step and usage count | `rt.Progress` |
+| A new conversation's title | `rt.Title`, or `conversations.titleModel` in config |
 
 Every one of these has its interface in the `core` package. `lorn` re-exports all of them, so most programs import only `lorn`.
 
@@ -110,23 +112,33 @@ Every read takes a `core.Scope`, and the driver must return `core.ErrNotFound` f
 | `core.TreeCharger` | `treeBudget` |
 | `core.ChildCounter` | `maxChildren` |
 | `core.FenceSaver` | Text tool-call protocol |
+| `core.Canceler` | `Runtime.Cancel` |
 
-A memory driver implements `core.ContextStore` to support conversations. The SQLite driver implements every capability. Read [sqlite/async.go](sqlite/async.go) as the reference.
+A memory driver can implement these:
+
+| Interface | Needed for |
+| --- | --- |
+| `core.ContextStore` | Conversations: history for context-on invocations |
+| `core.StepFencer` | Refusing a step written by an attempt that was replaced |
+| `core.ConversationStore` | `Runtime.Conversations`, titles, rename and delete |
+| `core.SummaryStore` | Reusing a `summary` compression instead of writing it on every call |
+
+The SQLite and Postgres drivers implement every capability. They share their queries, in [internal/runsql](internal/runsql/runsql.go) and [internal/memsql](internal/memsql/memsql.go), so they behave the same. [internal/drivertest](internal/drivertest/drivertest.go) is the conformance suite both run: use it as the checklist for your own driver.
 
 ## Packages
 
 | Package | Public | What it holds |
 | --- | --- | --- |
-| `lorn` | yes | The facade: `Open`, `Enqueue`, `ExecuteNext`, `ExecuteUntilEmpty`, `Await`, `Get`, `Trace`, `Find`, `HTTPHandler`, `MCPHandler`, `ServeMCP`, `Work`, and every name from `core` |
+| `lorn` | yes | The facade: `Open`, `Enqueue`, `ExecuteNext`, `ExecuteUntilEmpty`, `Await`, `Get`, `Trace`, `Find`, `Cancel`, `Conversations`, `HTTPHandler`, `MCPHandler`, `ServeMCP`, `Work`, and every name from `core` |
 | `lorn/core` | yes | Records, interfaces, errors, registries and hooks. Standard library only |
 | `lorn/sqlite` | yes | SQLite queue and store. Registers `sqlite` |
-| `lorn/postgres` | yes | Postgres store. Registers `postgres` for memory |
-| `lorn/kafka` | yes | Kafka queue. Registers `kafka` for async |
+| `lorn/postgres` | yes | Postgres queue and store. Registers `postgres` for async and memory |
+| `lorn/kafka` | yes | Kafka queue, with its run store in SQLite or Postgres. Registers `kafka` for async |
 | `lorn/llm` | yes | The model router and the `echo`, `openai`, `grok` and `claude` drivers. Standard library only |
 | `lorn/tools` | yes | The optional starter tool, `echo_args` |
 | `cmd/lorn` | program | The ready-made CLI, HTTP and MCP program. Imports every driver |
 | `examples/embed` | program | A small host program that embeds Lorn |
-| `internal/...` | no | Codecs, config loading, modes, compression, usage, limits, the HTTP and MCP handlers, the worker and the CLI |
+| `internal/...` | no | Codecs, config loading, modes, compression, usage, limits, the shared SQL queue and store (`runsql`, `memsql`), the HTTP and MCP handlers, the worker, the CLI, and test helpers |
 
 Code under `internal/` can change in any release. Build against the public packages.
 
@@ -150,6 +162,19 @@ Code under `internal/` can change in any release. Build against the public packa
 - **The HTTP MCP endpoint now applies `http.maxBytes`** to its request body, like the HTTP API.
 - **The MCP `inputSchema` now lists `conversationId` and `await`,** which the handler already read.
 - **Everything else keeps its name:** `lorn.Config`, `lorn.Identity`, `lorn.EnqueueRequest`, `lorn.RegisterTool`, `lorn.TokenAuth`, `lorn.WindowCompression`, `lorn.EchoTool` and the rest. They are aliases of the `core` names, so values pass freely between `lorn` and `core`.
+
+### New in 0.3.0
+
+These are additions. Nothing that worked before changes.
+
+- **Progress hook.** Set `rt.Progress` to receive every status change, saved step and usage count, in order. It runs on its own goroutine, so a slow or failing hook never holds up a run. See [Progress](#progress).
+- **Cancel.** `rt.Cancel(ctx, scope, id)`, `POST /v1/invocations/{id}/cancel`, the MCP tool `lorn_cancel` and `lorn cancel` stop an invocation and its children. See [Cancel](#cancel).
+- **Conversation records.** `rt.Conversations`, `Conversation`, `RenameConversation` and `DeleteConversation`, with HTTP routes, MCP tools and `lorn conversations`. A new conversation can be titled by `rt.Title` or by `conversations.titleModel`. See [Conversations](#conversations).
+- **Summary compression.** `compression.driver: summary` has the model summarise older messages, saves the summary and reuses it. See [Compression](#compression).
+- **A Postgres queue.** `async.driver: postgres` claims with `FOR UPDATE SKIP LOCKED`, so workers on several hosts share one database. The Kafka driver can keep its run store there too (`async.store: postgres`).
+- **Fenced step writes.** A step written by an attempt that lost its lease is refused by the store itself, not only by the queue check before it.
+- **New status `cancelled`,** and new errors `lorn.ErrCancelled` and `lorn.ErrFinished`. HTTP maps both to `409`.
+- **Existing SQLite and Postgres files upgrade in place.** Open adds the new columns and tables.
 
 ## At a glance
 
@@ -198,11 +223,12 @@ Zero flags uses the defaults: SQLite, invocation `agent`, step `reply`, model `e
 
 ```yaml
 async:
-  driver: sqlite          # sqlite | kafka | a RegisterAsync name; import the driver package
-  dsn: lorn-async.db
+  driver: sqlite          # sqlite | postgres | kafka | a RegisterAsync name; import the driver package
+  dsn: lorn-async.db      # postgres: postgres://user:pass@host/db?sslmode=disable
   brokers: host:9092      # kafka only
   topic: lorn.runs        # kafka default
   group: lorn             # kafka default
+  store: ""               # kafka only: sqlite | postgres; empty picks postgres for a postgres dsn
 memory:
   driver: sqlite          # sqlite | postgres | a RegisterMemory name; import the driver package
   dsn: lorn.db            # postgres: postgres://user:pass@host/db?sslmode=disable
@@ -211,8 +237,11 @@ runtime:
   interval: 250ms         # sleep after an empty database claim
 maxLoops: 8               # cap when a tool policy is on; toolPolicy none ignores this
 compression:
-  driver: none            # none | window | a RegisterCompression name
+  driver: none            # none | window | summary | a RegisterCompression name
   limit: 0                # compress when context has more messages than this
+  model: ""               # summary only: the model that writes it; empty uses the run's model
+conversations:
+  titleModel: ""          # ask this model for a title after a conversation's first exchange
 usage:
   driver: none            # none | provider | estimate | a RegisterUsage name
   missing: ignore         # ignore | estimate
@@ -253,7 +282,7 @@ models:
 
 `driver: kafka` with empty `brokers` fails at open with `lorn: kafka async driver needs brokers`. Kafka also requires the environment variable `LORN_QUEUE_KEY`. Open fails without it: `lorn: kafka async driver needs LORN_QUEUE_KEY`. SQLite does not use that key.
 
-Kafka carries one signed message per run: `{"id","sig"}`. The run row, its status, its lease, and its principal live in the shared store at `async.dsn` (SQLite). Another process that opens the same DSN and the same topic can claim the run and read the result. A restart still sees rows written before it stopped. `Get` does not depend on the memory of the process that enqueued the run.
+Kafka carries one signed message per run: `{"id","sig"}`. The run row, its status, its lease, and its principal live in the shared store at `async.dsn`. A file path is a SQLite store, which processes on one machine can share. A `postgres://` URL, or `store: postgres`, is a Postgres store, which workers on any host can share. Another process that opens the same store and the same topic can claim the run and read the result. A restart still sees rows written before it stopped. `Get` does not depend on the memory of the process that enqueued the run.
 
 The message is only the id and the signature:
 
@@ -433,11 +462,43 @@ History is one conversation id plus organization, tenant, and user. The same con
 
 `lorn.spawn` accepts `conversation`. An empty value mints a new id for the child. Context false does not read or write history. Context true loads prior user, assistant, and tool messages for that key. The stored history stays complete. Compression changes only the list the model sees.
 
+### Conversation records
+
+When an invocation with context on finishes, its conversation gets a record: `id`, `title`, the organization, tenant and user it belongs to, `lastInvocationId`, `createdAt` and `updatedAt`. Context-off invocations do not make one.
+
+```go
+list, _ := rt.Conversations(ctx, scope)         // newest first
+c, _ := rt.Conversation(ctx, scope, "trip")
+_ = rt.RenameConversation(ctx, scope, "trip", "Trip plans")
+_ = rt.DeleteConversation(ctx, scope, "trip")   // removes its history and summary
+```
+
+Every call is scoped like `Get`: a principal sees only its own conversations, and one outside the scope is `lorn: not found`. Delete removes the stored history and the summary. The invocations and their steps stay, so `Get` still returns them.
+
+A new conversation is titled after its first exchange, before the run completes:
+
+- `rt.Title`, when set, gets the first messages and returns the title.
+- Otherwise `conversations.titleModel` asks that model for one.
+- With neither, the title stays empty.
+
+A title is trimmed to its first line and 80 characters. A failing title is logged. It never fails the run.
+
 ## Compression
 
 Compression is off by default. It runs only when context is on, the driver is not `none`, and the prior message count is above `limit`. The stored history stays complete. The model sees the shorter list.
 
-`window` keeps the last `limit` messages. Register another strategy before the invocation:
+`window` keeps the last `limit` messages.
+
+`summary` keeps the meaning instead. When the history passes `limit`, the model summarises everything except the most recent `limit / 2` messages. The summary goes to the model as one system message that starts `Summary of the earlier conversation:`, followed by those recent messages. The summary is saved with the conversation and reused on later calls. It is written again, starting from the old summary, only when the messages after it pass `limit` again. `compression.model` picks the model that writes it. Empty uses the run's model.
+
+```yaml
+compression:
+  driver: summary
+  limit: 20
+  model: cheap-model
+```
+
+Register another strategy before the invocation:
 
 ```go
 lorn.RegisterCompression("mine", func(limit int) lorn.Compactor { return mine{n: limit} })
@@ -678,11 +739,50 @@ Each run stores `lease` and `maxAttempts` at enqueue. The defaults are `30s` and
 
 `Claim` sets status `running`, sets `lease_until`, records the worker id, and adds one attempt. While the run is active the worker renews the lease on a timer, about every one third of the lease, and again before each model call. A renewal that fails stops that worker. `Claim` also takes a `running` row whose lease has expired when `attempt` is still below `maxAttempts`. A row at the attempt cap with an expired lease is marked `failed` with `lorn: lease expired`.
 
-Every step write and every finish checks the attempt and the worker id. A worker whose lease was taken gets `lorn: lease lost`. That worker does not save a step and does not finish the run. `ExecuteNext` and `Await` do not mark that run failed. The worker that holds the current attempt is the only one that can write.
+Every step write and every finish checks the attempt and the worker id. When an attempt starts, the runtime also raises a fence in the memory store to that attempt number. The store refuses any step from an older attempt, even one whose model call was already in flight. A worker whose lease was taken gets `lorn: lease lost`. That worker does not save a step and does not finish the run. `ExecuteNext` and `Await` do not mark that run failed. The worker that holds the current attempt is the only one that can write.
 
 A reclaimed run resumes after the last saved step. It does not repeat a saved model reply. It does not run a tool whose result is already saved. A tool may implement `RetrySafe() bool`. The default is not retry-safe. A non-retry-safe tool that was interrupted mid-call fails the run with `lorn: tool <name> is not retry-safe`. A retry-safe tool with no saved result may run again.
 
-Kafka commits the offset after the run finishes. A redelivered completed or failed record is skipped.
+Kafka commits the offset after the run finishes. A redelivered completed, failed or cancelled record is skipped.
+
+## Progress
+
+Set `rt.Progress` to see a run as it happens. Lorn never sends events anywhere itself. Your hook decides whether to stream them to a browser, publish them to Kafka, or drop them.
+
+```go
+rt.Progress = func(ctx context.Context, ev lorn.Event) error {
+	switch ev.Kind {
+	case lorn.EventStatus: // ev.Status: queued, running, completed, failed or cancelled
+	case lorn.EventStep:   // ev.Step: a saved model reply or tool result
+	case lorn.EventUsage:  // ev.Usage: the token count for one model call
+	}
+	return nil
+}
+```
+
+Every event has `Seq`, `InvocationID`, `ParentID`, `ConversationID`, the run's `Identity` and `At`. A child invocation reports its own events with `ParentID` set, so its `running` and `completed` events are "child started" and "child finished" for the parent.
+
+The hook runs on one goroutine per runtime, in order, and never on the run's own goroutine:
+
+- A slow hook delays later events, not the run. Up to 1024 events wait. After that, new events are dropped and logged.
+- An error or a panic in the hook is logged, and the next event is still delivered.
+- `rt.Close` gives the hook two seconds to catch up.
+
+Each runtime reports what it does. With several processes, the one that enqueues reports `queued`, and the worker that runs it reports `running`, the steps and the finish.
+
+## Cancel
+
+```go
+err := rt.Cancel(ctx, scope, id)
+```
+
+- **A queued invocation** becomes `cancelled` and is never claimed.
+- **A running invocation** stops at its next step boundary, or when its in-flight model or tool call returns. It ends `cancelled`, and that call's result is not saved. A worker also checks for a cancel on its lease timer.
+- **Children** that have not finished are cancelled too, all the way down.
+- **Scope** works like `Get`: an invocation outside the caller's scope is `lorn: not found`.
+- **A finished invocation** returns `lorn: invocation already finished`.
+
+`Await` on a cancelled invocation returns `lorn: invocation cancelled`. A finish from a worker never overwrites `cancelled`.
 
 ## Queue processor
 
@@ -758,6 +858,10 @@ go run ./cmd/lorn enqueue --input "hello"
 go run ./cmd/lorn serve --addr :8080 --config lorn.yaml
 go run ./cmd/lorn mcp --config lorn.yaml
 go run ./cmd/lorn runtime --config lorn.yaml
+go run ./cmd/lorn cancel --id <invocation id>
+go run ./cmd/lorn conversations
+go run ./cmd/lorn conversations rename --id trip --title "Trip plans"
+go run ./cmd/lorn conversations delete --id trip
 ```
 
 `invocation`, `run`, and `enqueue` share the flags below. `enqueue` prints the id and returns. It does not wait. `invocation` and `run` wait for that id.
@@ -784,6 +888,8 @@ go run ./cmd/lorn runtime --config lorn.yaml
 | `--wait` | `invocation`, `run`, `enqueue` | empty | `true` runs this child before the caller continues. |
 | `--trace` | `invocation`, `run`, `enqueue` | false | Also print the run id. `enqueue` returns before a trace exists. |
 | `--addr` | `serve` | `:8080` | Listen address. |
+| `--id` | `cancel`, `conversations rename`, `conversations delete` | none | The invocation or conversation id. |
+| `--title` | `conversations rename` | empty | The new title. |
 
 `lorn --version` prints:
 
@@ -811,6 +917,12 @@ run 15132647-0336-449c-8734-1a24232cf295
 ```text
 218da699-a365-41bd-bec5-e84d537ee554 completed
 1 echo-override hello
+```
+
+`lorn cancel` prints `<id> cancelled`. Cancelling it again fails with `error: lorn: invocation already finished`. `lorn conversations` prints one line per conversation, newest first: the id, the last update, and the title, separated by tabs:
+
+```text
+trip	2027-01-01T22:52:02Z	Trip plans
 ```
 
 `lorn serve` logs `lorn listening on :8080` and serves HTTP and `POST /mcp` on the same port. It mounts `rt.MCPHandler()` at `/mcp` and `rt.HTTPHandler()` at `/`, the same handlers your program can mount. `lorn mcp` reads one JSON object at a time from stdin and writes one JSON object plus a newline to stdout. It sends no auth header.
@@ -866,6 +978,29 @@ Empty identity fields are omitted. A non-empty model adds `"model"` on the invoc
 
 `error` is present on the trace only when non-empty.
 
+`POST /v1/invocations/{id}/cancel` cancels the invocation and its children. See [Cancel](#cancel).
+
+| Status | When |
+| --- | --- |
+| `200` | `{"id":"<id>","status":"cancelled"}` |
+| `404` | Unknown id, or outside the caller scope. |
+| `409` | It already finished: `{"error":"lorn: invocation already finished"}`. |
+
+A `POST /v1/invocations` whose invocation is cancelled while the request waits returns `409` `{"error":"lorn: invocation cancelled"}`.
+
+Conversations, scoped like every other read. See [Conversation records](#conversation-records).
+
+| Route | Returns |
+| --- | --- |
+| `GET /v1/conversations` | `200` `{"conversations":[...]}`, newest first. An empty list is `[]`. |
+| `GET /v1/conversations/{id}` | `200` `{"conversation":{...}}`, or `404`. |
+| `PATCH /v1/conversations/{id}` with `{"title":"..."}` | `200` and the renamed conversation, or `404`. |
+| `DELETE /v1/conversations/{id}` | `204`, or `404`. |
+
+```json
+{"conversations":[{"id":"trip","title":"Trip plans","lastInvocationId":"19e69736-60d2-4ad5-ae0a-468827fe3144","createdAt":"2027-01-01T22:53:12.097Z","updatedAt":"2027-01-01T22:53:12.097Z"}]}
+```
+
 Unknown invocation name is `400`:
 
 ```json
@@ -876,7 +1011,7 @@ A model error during `Await` is `502` `{"error":"..."}`.
 
 ## MCP
 
-One tool: `lorn_invocation`. Protocol `2024-11-05`. Methods: `initialize`, `tools/list`, `tools/call`. Any other method, including `notifications/initialized`, returns JSON-RPC `-32601`. No resources, prompts, or sampling. `capabilities.tools` is `{}`.
+Five tools: `lorn_invocation`, `lorn_cancel`, `lorn_conversations`, `lorn_conversation_rename` and `lorn_conversation_delete`. Protocol `2024-11-05`. Methods: `initialize`, `tools/list`, `tools/call`. Any other method, including `notifications/initialized`, returns JSON-RPC `-32601`. No resources, prompts, or sampling. `capabilities.tools` is `{}`.
 
 Stdio (`lorn mcp`) and `POST /mcp` use the same bodies. HTTP status is `200` for JSON-RPC results and for `-32601`. A bad tool payload is HTTP `400` `{"error":"..."}` with no `jsonrpc` wrapper. An enqueue failure is HTTP `400`. An `Await` failure is HTTP `502`. Auth failure on HTTP MCP is HTTP `401` `{"error":"lorn: unauthenticated"}` or HTTP `403` `{"error":"lorn: forbidden"}` when the host returns `ErrForbidden`. `initialize`, `tools/list`, and `tools/call` all use that check when `Auth` is set. Stdio MCP does not send `Authorization`. The body limit and the server timeouts are the same as the HTTP API.
 
@@ -901,12 +1036,14 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Enqueue one Lorn invocation.","inputSchema":{"properties":{"await":{"type":"boolean"},"compression":{"type":"string"},"compressionLimit":{"type":"number"},"context":{"type":"boolean"},"conversationId":{"type":"string"},"entityId":{"type":"string"},"inheritContext":{"type":"boolean"},"input":{"type":"string"},"invocation":{"type":"string"},"maxLoops":{"type":"number"},"mode":{"type":"string"},"model":{"type":"string"},"owner":{"type":"object"},"parentId":{"type":"string"},"parentType":{"type":"string"},"toolPolicy":{"type":"string"},"usage":{"type":"string"},"wait":{"type":"boolean"}},"required":["input"],"type":"object"},"name":"lorn_invocation"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Enqueue one Lorn invocation.","inputSchema":{"properties":{"await":{"type":"boolean"},"compression":{"type":"string"},"compressionLimit":{"type":"number"},"context":{"type":"boolean"},"conversationId":{"type":"string"},"entityId":{"type":"string"},"inheritContext":{"type":"boolean"},"input":{"type":"string"},"invocation":{"type":"string"},"maxLoops":{"type":"number"},"mode":{"type":"string"},"model":{"type":"string"},"owner":{"type":"object"},"parentId":{"type":"string"},"parentType":{"type":"string"},"toolPolicy":{"type":"string"},"usage":{"type":"string"},"wait":{"type":"boolean"}},"required":["input"],"type":"object"},"name":"lorn_invocation"},{"description":"Cancel a queued or running invocation and its children.","inputSchema":{"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"name":"lorn_cancel"},{"description":"List your conversations, newest first.","inputSchema":{"properties":{},"type":"object"},"name":"lorn_conversations"},{"description":"Set a conversation's title.","inputSchema":{"properties":{"id":{"type":"string"},"title":{"type":"string"}},"required":["id","title"],"type":"object"},"name":"lorn_conversation_rename"},{"description":"Delete a conversation and its stored history.","inputSchema":{"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"name":"lorn_conversation_delete"}]}}
 ```
 
 `input` is required. `invocation` defaults to `agent`. `model` overrides the invocation for this call. `maxLoops` `0` or omitted keeps the config value. `toolPolicy` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the invocation, then the mode. `mode` is `chat`, `judge`, `servitor`, or `blind`. `compression` is `none`, `window`, or a registered name. `usage` is `none`, `provider`, `estimate`, or a registered counter. `owner` is a string map. `parentId`, `parentType`, `inheritContext`, and `wait` are the child fields.
 
 Empty `conversationId` starts a new conversation. `"await": false` returns the text `{"id":"<invocation id>"}` and does not wait. Omitted `await` waits for that id only.
+
+`lorn_cancel` takes `{"id"}` and returns the text `{"id":"<id>","status":"cancelled"}`. `lorn_conversations` takes no arguments and returns `{"conversations":[...]}`. `lorn_conversation_rename` takes `{"id","title"}` and returns the conversation. `lorn_conversation_delete` takes `{"id"}`. All four are scoped like the HTTP routes. A missing id is HTTP `404` on HTTP MCP, and a finished invocation is `409`. An unknown tool name returns JSON-RPC `-32602`.
 
 Request `tools/call`:
 
@@ -975,7 +1112,7 @@ tr, _ := rt.Trace(ctx, lorn.Scope{}, id)       // internal run; tr.Usage is the 
 | Call | What it does |
 | --- | --- |
 | `Open(ctx, cfg, llm)` | Opens the drivers config names. A nil LLM uses the config router. |
-| `Close()` | Closes the queue and the store. `defer rt.Close()` releases the SQLite files. |
+| `Close()` | Stops progress delivery, then closes the queue and the store. `defer rt.Close()` releases the SQLite files. |
 | `Enqueue(ctx, req)` | Queues one invocation and returns its id. It does not run the work. |
 | `Await(ctx, scope, id)` | Runs that id, or waits while another worker runs it. It never claims a different invocation. A request path uses it. |
 | `ExecuteNext(ctx)` | Claims and runs one queued invocation. Returns `ErrEmpty` when there is none. A worker uses it. |
@@ -984,6 +1121,10 @@ tr, _ := rt.Trace(ctx, lorn.Scope{}, id)       // internal run; tr.Usage is the 
 | `Get(ctx, scope, id)` | The public invocation and its steps. |
 | `Trace(ctx, scope, id)` | The internal run. `Trace.Usage` is the token roll-up when usage is on. |
 | `Find(ctx, scope, query)` | Invocations that match an owner query. An async driver with no `Find` returns `lorn: async driver cannot list runs`. |
+| `Cancel(ctx, scope, id)` | Cancels a queued or running invocation and its children. See [Cancel](#cancel). |
+| `Conversations(ctx, scope)`, `Conversation(ctx, scope, id)` | Conversation records in scope, newest first. |
+| `RenameConversation(ctx, scope, id, title)`, `DeleteConversation(ctx, scope, id)` | Change or remove one. Delete removes its history and summary. |
+| `Progress`, `Title` | Fields you set: the progress hook and the title hook. See [Progress](#progress). |
 | `HTTPHandler()`, `MCPHandler()` | Handlers to mount on your server. See [HTTP](#http) and [MCP](#mcp). |
 | `ServeMCP(ctx, in, out)` | MCP over stdio. |
 | `HTTPServer(addr, handler)` | An `http.Server` with the timeouts from config. A nil handler serves `HTTPHandler()`. |

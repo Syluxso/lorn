@@ -1,4 +1,5 @@
-// Package mcp is Lorn's MCP server, over HTTP or stdio. It exposes one tool, lorn_invocation.
+// Package mcp is Lorn's MCP server, over HTTP or stdio. Its tools are lorn_invocation,
+// lorn_cancel, lorn_conversations, lorn_conversation_rename and lorn_conversation_delete.
 // The lorn facade exposes it as Runtime.MCPHandler and Runtime.ServeMCP.
 package mcp
 
@@ -97,17 +98,14 @@ func handle(ctx context.Context, svc httpapi.Service, version string, req reques
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 		})
 	case "tools/list":
-		return http.StatusOK, result(req.ID, map[string]any{
-			"tools": []map[string]any{{
-				"name":        "lorn_invocation",
-				"description": "Enqueue one Lorn invocation.",
-				"inputSchema": inputSchema,
-			}},
-		})
+		return http.StatusOK, result(req.ID, map[string]any{"tools": toolList()})
 	case "tools/call":
 		var c call
 		if err := json.Unmarshal(req.Params, &c); err != nil {
 			return http.StatusBadRequest, map[string]string{"error": err.Error()}
+		}
+		if c.Name != "" && c.Name != "lorn_invocation" {
+			return callOther(ctx, svc, req, c, authorization)
 		}
 		var args httpapi.Body
 		_ = json.Unmarshal(c.Arguments, &args)
@@ -136,6 +134,78 @@ func handle(ctx context.Context, svc httpapi.Service, version string, req reques
 			"jsonrpc": "2.0",
 			"id":      req.ID,
 			"error":   map[string]any{"code": -32601, "message": "method not found"},
+		}
+	}
+}
+
+var idSchema = map[string]any{
+	"type":       "object",
+	"properties": map[string]any{"id": map[string]string{"type": "string"}},
+	"required":   []string{"id"},
+}
+
+func toolList() []map[string]any {
+	return []map[string]any{
+		{"name": "lorn_invocation", "description": "Enqueue one Lorn invocation.", "inputSchema": inputSchema},
+		{"name": "lorn_cancel", "description": "Cancel a queued or running invocation and its children.", "inputSchema": idSchema},
+		{"name": "lorn_conversations", "description": "List your conversations, newest first.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+		{"name": "lorn_conversation_rename", "description": "Set a conversation's title.", "inputSchema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":    map[string]string{"type": "string"},
+				"title": map[string]string{"type": "string"},
+			},
+			"required": []string{"id", "title"},
+		}},
+		{"name": "lorn_conversation_delete", "description": "Delete a conversation and its stored history.", "inputSchema": idSchema},
+	}
+}
+
+func callOther(ctx context.Context, svc httpapi.Service, req request, c call, authorization string) (int, any) {
+	var args struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	_ = json.Unmarshal(c.Arguments, &args)
+	who, err := svc.Identify(ctx, authorization)
+	if err != nil {
+		return httpapi.AuthStatus(err), map[string]string{"error": err.Error()}
+	}
+	scope := svc.CallerScope(who)
+	fail := func(err error) (int, any) {
+		return httpapi.ErrStatus(err), map[string]string{"error": err.Error()}
+	}
+	switch c.Name {
+	case "lorn_cancel":
+		if err := svc.Cancel(ctx, scope, args.ID); err != nil {
+			return fail(err)
+		}
+		return http.StatusOK, text(req.ID, map[string]string{"id": args.ID, "status": "cancelled"})
+	case "lorn_conversations":
+		list, err := svc.Conversations(ctx, scope)
+		if err != nil {
+			return fail(err)
+		}
+		return http.StatusOK, text(req.ID, map[string]any{"conversations": list})
+	case "lorn_conversation_rename":
+		if err := svc.RenameConversation(ctx, scope, args.ID, args.Title); err != nil {
+			return fail(err)
+		}
+		conv, err := svc.Conversation(ctx, scope, args.ID)
+		if err != nil {
+			return fail(err)
+		}
+		return http.StatusOK, text(req.ID, map[string]any{"conversation": conv})
+	case "lorn_conversation_delete":
+		if err := svc.DeleteConversation(ctx, scope, args.ID); err != nil {
+			return fail(err)
+		}
+		return http.StatusOK, text(req.ID, map[string]string{"id": args.ID, "status": "deleted"})
+	default:
+		return http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"error":   map[string]any{"code": -32602, "message": "unknown tool " + c.Name},
 		}
 	}
 }

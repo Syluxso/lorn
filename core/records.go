@@ -96,6 +96,8 @@ type StepRecord struct {
 	CallID       string
 	CallerClient string
 	CallerKind   string
+	// Attempt is the run attempt that wrote the step. A StepFencer refuses an older one.
+	Attempt int
 }
 
 // Invocation is the public view of one enqueued invocation and its steps.

@@ -1,6 +1,7 @@
 async:
-  driver: sqlite
+  driver: sqlite          # sqlite, postgres or kafka
   dsn: lorn-async.db
+  # store: postgres       # kafka only: where run status lives (sqlite or postgres)
 memory:
   driver: sqlite
   dsn: lorn.db
@@ -20,8 +21,11 @@ http:
   maxBytes: 1048576
 maxLoops: 8
 compression:
-  driver: none
+  driver: none            # none, window or summary
   limit: 0
+  # model: claude         # summary only: model that writes the summary
+conversations:
+  titleModel: ""          # model that names new conversations; empty = no titles
 usage:
   driver: none
   missing: ignore

@@ -30,6 +30,14 @@ type Runtime struct {
 	workerID string
 	Auth     Auth
 	Loop     Loop
+	// Progress, when set, receives every status change, saved step and usage count.
+	// It runs on its own goroutine, so a slow or failing hook never holds up a run.
+	Progress ProgressFunc
+	// Title, when set, names a new conversation after its first exchange.
+	// Without it, conversations.titleModel in config asks a model; with neither, titles stay empty.
+	Title TitleFunc
+
+	progress progress
 }
 
 // Open builds a runtime from config. A nil LLM uses Echo.
@@ -56,8 +64,10 @@ func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 	return rt, nil
 }
 
-// Close closes the queue and the memory store when they implement io.Closer.
+// Close stops progress delivery, giving the hook two seconds to catch up,
+// then closes the queue and the memory store when they implement io.Closer.
 func (rt *Runtime) Close() error {
+	rt.closeProgress(2 * time.Second)
 	var err error
 	if c, ok := rt.async.(io.Closer); ok {
 		err = c.Close()
@@ -225,6 +235,8 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 	if err := rt.async.Enqueue(ctx, rec); err != nil {
 		return "", err
 	}
+	rec.Status = "queued"
+	rt.emitStatus(ctx, rec, "queued", "")
 	return rec.ID, nil
 }
 
@@ -238,16 +250,44 @@ func (rt *Runtime) ExecuteNext(ctx context.Context) error {
 		return err
 	}
 	ctx = core.WithAttempt(ctx, rec.Attempt)
-	if err := rt.execute(ctx, rec); err != nil {
-		if errors.Is(err, ErrLeaseLost) {
-			return err
-		}
-		if cerr := rt.async.Complete(ctx, rec.ID, "failed", err.Error()); errors.Is(cerr, ErrLeaseLost) {
-			return ErrLeaseLost
-		}
+	rt.emitStatus(ctx, rec, "running", "")
+	err = rt.executeClaimed(ctx, rec)
+	if errors.Is(err, ErrCancelled) {
+		return nil
+	}
+	return err
+}
+
+// executeClaimed runs a claimed record and fails it when the loop returns an error.
+// It returns ErrCancelled when the run was cancelled and ErrLeaseLost when another worker owns it.
+func (rt *Runtime) executeClaimed(ctx context.Context, rec RunRecord) error {
+	err := rt.execute(ctx, rec)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrCancelled) {
+		rt.release(ctx, rec.ID)
+		return ErrCancelled
+	}
+	if errors.Is(err, ErrLeaseLost) {
 		return err
 	}
-	return nil
+	cerr := rt.complete(ctx, rec, "failed", err.Error())
+	switch {
+	case errors.Is(cerr, ErrCancelled):
+		rt.release(ctx, rec.ID)
+		return ErrCancelled
+	case errors.Is(cerr, ErrLeaseLost):
+		return ErrLeaseLost
+	}
+	return err
+}
+
+// release lets a queue that holds a message for the run (Kafka) commit it.
+func (rt *Runtime) release(ctx context.Context, id string) {
+	if r, ok := rt.async.(interface{ Release(context.Context, string) }); ok {
+		r.Release(ctx, id)
+	}
 }
 
 // Await runs one invocation and waits until it finishes.
@@ -280,6 +320,8 @@ func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
 				return fmt.Errorf("lorn: invocation failed")
 			}
 			return fmt.Errorf("%s", rec.Error)
+		case "cancelled":
+			return ErrCancelled
 		case "queued":
 			claimer, ok := rt.async.(core.ClaimByID)
 			if !ok {
@@ -294,16 +336,8 @@ func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
 				continue
 			}
 			ctx = core.WithAttempt(ctx, claimed.Attempt)
-			if err := rt.execute(ctx, claimed); err != nil {
-				if errors.Is(err, ErrLeaseLost) {
-					return err
-				}
-				if cerr := rt.async.Complete(ctx, id, "failed", err.Error()); errors.Is(cerr, ErrLeaseLost) {
-					return ErrLeaseLost
-				}
-				return err
-			}
-			return nil
+			rt.emitStatus(ctx, claimed, "running", "")
+			return rt.executeClaimed(ctx, claimed)
 		default:
 			if err := rt.sleepAwait(ctx, deadline, wait); err != nil {
 				return err
@@ -456,11 +490,16 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 	}
 	ctx = core.WithIdentity(ctx, rec.Identity())
 	ctx = core.WithAttempt(ctx, rec.Attempt)
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	if f, ok := rt.mem.(core.StepFencer); ok && rec.Attempt > 0 {
+		if err := f.FenceSteps(ctx, rec.ID, rec.Attempt); err != nil {
+			return err
+		}
+	}
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	go func() {
 		if err := rt.keepLease(runCtx, rec); err != nil {
-			cancel()
+			cancel(err)
 		}
 	}()
 	err := loop.Run(runCtx, rt, rec)
@@ -469,6 +508,9 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 	}
 	if ctx.Err() != nil {
 		return err
+	}
+	if errors.Is(err, ErrCancelled) || errors.Is(context.Cause(runCtx), ErrCancelled) {
+		return ErrCancelled
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, ErrLeaseLost) {
 		return ErrLeaseLost
@@ -479,7 +521,11 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 // Finish marks the run completed or failed.
 // A replacement Loop calls this when it ends the turn.
 func (rt *Runtime) Finish(ctx context.Context, id, status, errText string) error {
-	return rt.async.Complete(ctx, id, status, errText)
+	rec, err := rt.async.Get(ctx, Scope{}, id)
+	if err != nil {
+		return err
+	}
+	return rt.complete(ctx, rec, status, errText)
 }
 
 // executeSteps is the default single-pass (or limited multi-pass) implementation.
@@ -509,7 +555,7 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 			if err != nil {
 				return err
 			}
-			prior, err = compression.Apply(ctx, rec, prior)
+			prior, err = rt.compress(ctx, rec, hist, limits.FirstNonEmpty(rec.Model, spec.Model, env.Model), prior)
 			if err != nil {
 				return err
 			}
@@ -575,6 +621,9 @@ func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name 
 			return seq, roll, true, nil
 		}
 		if err := rt.renewLease(ctx, rec); err != nil {
+			return seq, roll, false, err
+		}
+		if err := rt.guard(ctx, rec.ID); err != nil {
 			return seq, roll, false, err
 		}
 		callMessages := *messages
@@ -652,12 +701,14 @@ func (rt *Runtime) recordStep(ctx context.Context, rec RunRecord, step StepRecor
 	step.ParentType = rec.ParentType
 	step.CallerClient = rec.CallerClient
 	step.CallerKind = rec.CallerKind
+	step.Attempt = rec.Attempt
 	if err := rt.guard(ctx, rec.ID); err != nil {
 		return Usage{}, err
 	}
 	if err := rt.mem.AppendStep(ctx, step); err != nil {
 		return Usage{}, err
 	}
+	rt.emitStep(ctx, rec, step)
 	return step.Usage, nil
 }
 
@@ -678,7 +729,7 @@ func (rt *Runtime) finishShaped(ctx context.Context, rec RunRecord, name, model,
 	}, Completion{}, CompletionResult{}, false); err != nil {
 		return err
 	}
-	return rt.async.Complete(ctx, rec.ID, "completed", "")
+	return rt.complete(ctx, rec, "completed", "")
 }
 
 func (rt *Runtime) finishRun(ctx context.Context, rec RunRecord, hist Scope, withContext bool, remembered []Message, roll Usage) error {
@@ -691,11 +742,12 @@ func (rt *Runtime) finishRun(ctx context.Context, rec RunRecord, hist Scope, wit
 				return err
 			}
 		}
+		rt.touchConversation(ctx, rec, hist, remembered)
 	}
 	if err := saveRunUsage(ctx, rt.async, rec.ID, roll); err != nil {
 		return err
 	}
-	return rt.async.Complete(ctx, rec.ID, "completed", "")
+	return rt.complete(ctx, rec, "completed", "")
 }
 
 func (rt *Runtime) allowModel(ctx context.Context, rec RunRecord) (bool, error) {
@@ -746,6 +798,9 @@ func (rt *Runtime) keepLease(ctx context.Context, rec RunRecord) error {
 			return nil
 		case <-ticker.C:
 			if err := rt.renewLease(ctx, rec); err != nil {
+				return err
+			}
+			if err := rt.guard(ctx, rec.ID); err != nil {
 				return err
 			}
 		}

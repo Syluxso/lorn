@@ -18,6 +18,14 @@ type Config struct {
 	Usage         UsageConfig               `yaml:"usage"`
 	HTTP          HTTPConfig                `yaml:"http"`
 	Security      SecurityConfig            `yaml:"security"`
+	Conversations ConversationsConfig       `yaml:"conversations"`
+}
+
+// ConversationsConfig sets how conversations are titled.
+// TitleModel asks that model for a title after a conversation's first exchange.
+// Empty leaves titling to the host's Runtime.Title hook, or off.
+type ConversationsConfig struct {
+	TitleModel string `yaml:"titleModel"`
 }
 
 // InvocationSpec is one named invocation. Steps lists step names in order.
@@ -66,9 +74,12 @@ type HTTPConfig struct {
 }
 
 // CompressionConfig selects a strategy. Driver none is the default.
+// Built in: window keeps the last Limit messages; summary has the model
+// summarise the older messages. Model is the summary model; empty uses the run's model.
 type CompressionConfig struct {
 	Driver string `yaml:"driver"`
 	Limit  int    `yaml:"limit"`
+	Model  string `yaml:"model"`
 }
 
 // UsageConfig selects how token counts are recorded.
