@@ -8,27 +8,44 @@
 
 # Lorn
 
-Headless async Go agent runtime. Module `github.com/Syluxso/lorn`. Version `1.0.0`. No harness. No chat app. One loop behind the library, the CLI, HTTP, and MCP.
+Lorn is a headless async Go agent runtime. Module `github.com/Syluxso/lorn`. Version `0.2.0`. One loop serves the library, the CLI, HTTP, and MCP. The licence is Apache-2.0. Copyright 2027 Nyberg Technology.
 
-An **invocation** is what you submit. A **step** is one model call in that invocation. A **run** is the internal queue record. The run id equals the invocation id. You see the run only on a trace.
+```sh
+go run ./cmd/lorn invocation --input "hello"
+```
+
+That command enqueues one invocation and waits. Echo repeats the input. No API key is required. The process prints the id, `completed`, and one step.
+
+| Mode | Use it when |
+| --- | --- |
+| `chat` | You want history for one conversation. |
+| `judge` | You want a JSON verdict: pass, fail, or hold. |
+| `servitor` | The input must be a servitor.v1 envelope. The output must be tool calls or a rejection. The protocol field name stays `envelope`. |
+| `blind` | You want one shot and no history. |
+
+`lorn enqueue` prints the id and returns. The worker runs the queue. `lorn invocation` and `lorn run` enqueue, then wait for that id only.
+
+## Reference
+
+An **invocation** is one piece of work. A **step** is one model call in that invocation. A **run** is the internal queue record. The run id equals the invocation id. You see the run only on a trace.
 
 ## Loop
 
 1. Config names the invocation, its model, and its step names in order.
-2. `Submit` only enqueues a run. SQLite is the default queue (`lorn-async.db`). Enqueue does not start work.
-3. `ExecuteOne` claims and executes one run when the caller asks. `Drain` repeats that until the queue is empty, then returns. Neither starts a background process.
+2. `Enqueue` only enqueues a run. SQLite is the default queue (`lorn-async.db`). Enqueue does not start work.
+3. `ExecuteNext` claims and executes one run when the caller asks. `ExecuteUntilEmpty` repeats that until the queue is empty, then returns. Neither starts a background process.
 4. Memory stores each step. SQLite is the default (`lorn.db`).
 5. The run status becomes `completed` or `failed`.
 
 `toolPolicy` chooses the tool path. `none` is the default. That path is one model pass for each named step. `auto`, `required`, `sequential`, and `parallel` pass tool definitions on the last step and execute tool calls. `maxLoops` caps those model calls. The default is `8`. A per-invocation value wins. `0` keeps the config value. `toolPolicy` `none` ignores `maxLoops`.
 
-`lorn invocation`, `lorn run`, `lorn serve`, and `lorn mcp` call `Drain` after submit because that command asked for the result. The long-running runtime is not part of those commands.
+`lorn invocation`, `lorn run`, `lorn serve`, and `lorn mcp` call `Await` for the id they just enqueued. A request does not execute a different invocation. `ExecuteUntilEmpty` is for the worker. The long-running runtime is not part of those commands.
 
-Model for a step, first non-empty wins: submit `--model` / JSON `model`, then the step `model`, then the invocation `model`, then the mode `model`, then `echo`.
+Model for a step, first non-empty wins: enqueue `--model` / JSON `model`, then the step `model`, then the invocation `model`, then the mode `model`, then `echo`.
 
 An unknown model name uses echo. The step still records the name you sent. A driver name that is not registered returns `lorn: unknown model driver "..."`.
 
-`echo` repeats the last user message. It ignores tool definitions. `openai` and `grok` POST `{baseUrl}/chat/completions` with `Authorization: Bearer` from `apiKeyEnv`. `grok` default base is `https://api.x.ai/v1`. `claude` POSTs `{baseUrl}/v1/messages` with header `x-api-key` and `anthropic-version: 2023-06-01`. Default base is `https://api.anthropic.com`. System messages are sent as the Claude `system` field. `max_tokens` is `1024`. When the completion has tools, `openai` and `grok` send a `tools` array of `{type:function, function:{name, description, parameters}}`. `claude` sends `{name, description, input_schema}`. A provider `tool_calls` or `tool_use` reply becomes `{"tool_calls":[{"name":"...","arguments":{}}]}` before the loop reads it.
+`echo` repeats the last user message. It ignores tool definitions. Tool calls are data on the completion. The loop does not read a `tool_calls` object out of assistant text. A model sets `textProtocol: true` to opt into text tool calls. That path is off by default. The marker is random for each run. `openai` and `grok` POST `{baseUrl}/chat/completions` with `Authorization: Bearer` from `apiKeyEnv`. `grok` default base is `https://api.x.ai/v1`. `claude` POSTs `{baseUrl}/v1/messages` with header `x-api-key` and `anthropic-version: 2023-06-01`. Default base is `https://api.anthropic.com`. System messages are sent as the Claude `system` field. `max_tokens` is `1024`. When the completion has tools, `openai` and `grok` send a `tools` array of `{type:function, function:{name, description, parameters}}`. `claude` sends `{name, description, input_schema}`. A provider `tool_calls` or `tool_use` reply is stored as structured tool calls. The text form stays `{"tool_calls":[{"name":"...","arguments":{}}]}` when the provider sent no separate text.
 
 HTTP models time out. Empty `timeout` means `60s`. `echo` ignores `timeout`.
 
@@ -79,19 +96,19 @@ models:
     driver: openai
     baseUrl: https://api.openai.com/v1
     apiKeyEnv: OPENAI_API_KEY
-    model: gpt-4o-mini
+    model: gpt-6-luna          # env OPENAI_MODEL overrides this
     timeout: 60s
   grok:
     driver: grok
     baseUrl: https://api.x.ai/v1
     apiKeyEnv: XAI_API_KEY
-    model: grok-4
+    model: grok-4.7            # env XAI_MODEL overrides this
     timeout: 60s
   claude:
     driver: claude
     baseUrl: https://api.anthropic.com
     apiKeyEnv: ANTHROPIC_API_KEY
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-6   # env ANTHROPIC_MODEL overrides this
     timeout: 60s
 ```
 
@@ -109,7 +126,7 @@ Compression is off by default. It runs only when context is on, the driver is no
 lorn.RegisterCompression("mine", func(limit int) lorn.Compactor { return mine{n: limit} })
 ```
 
-The submit value wins, then the invocation `compression`, then config. An unknown name returns `lorn: unknown compression "..."`. `limit` `0` does not compress.
+The enqueue value wins, then the invocation `compression`, then config. An unknown name returns `lorn: unknown compression "..."`. `limit` `0` does not compress.
 
 ```yaml
 invocations:
@@ -134,7 +151,7 @@ Counts are stored on the step, summed onto the invocation, and stored on the run
 `tenantId`, `userId`, `entityId`, and `owner` are optional. Empty values are omitted. When you set them, the run, the invocation, and each step store them. `Find` returns the matching invocations.
 
 ```go
-id, _ := rt.Submit(ctx, lorn.SubmitRequest{
+id, _ := rt.Enqueue(ctx, lorn.EnqueueRequest{
     Input: "hello", EntityID: "card-1", Owner: map[string]string{"agent": "a1"},
     Identity: lorn.Identity{TenantID: "t1", UserID: "u1"},
 })
@@ -143,7 +160,7 @@ invocations, _ := rt.Find(ctx, lorn.OwnerQuery{EntityID: "card-1"})
 
 ## Modes
 
-A mode is a named preset. It sets context, system text, allowed tools, tool policy, output shape, and the starting model. The same `Runtime` loop runs all of them. `--model` still wins for that invocation. Submit `toolPolicy` wins over the invocation, then the mode. An unknown tool policy returns `lorn: unknown tool policy "..."`. An unknown mode returns `lorn: unknown mode "..."`.
+A mode is a named preset. It sets context, system text, allowed tools, tool policy, output shape, and the starting model. The same `Runtime` loop runs all of them. `--model` still wins for that invocation. The enqueue `toolPolicy` wins over the invocation, then the mode. An unknown tool policy returns `lorn: unknown tool policy "..."`. An unknown mode returns `lorn: unknown mode "..."`.
 
 Built-ins:
 
@@ -280,23 +297,11 @@ modes:
 
 A child is an ordinary invocation with an optional parent. `parentId` empty means a root. `parentType` defaults to `invocation` when `parentId` is set. A child must set `mode`. It does not take the parent mode or the mode on the named invocation. The error is `lorn: child invocation needs a mode`.
 
-`inheritContext` true stores a snapshot of the parent messages at submit time. The child model sees that snapshot first. The snapshot is not stored as the child's own history. `false` or omitted starts clean. The child's own `context` flag still controls the child's history.
+`inheritContext` true stores a snapshot of the parent messages. The child model sees that snapshot first. The snapshot is not stored as the child's own history. `false` or omitted starts clean. The parent's mode must allow inherit. The child's own `context` flag still controls the child's history.
 
-`wait` true means the parent does not continue until that child status is `completed` or `failed`. The parent then writes a step with role `invocation`. The step name is the child invocation name. The content is the child's last assistant text. `wait` false writes that same step with the child id as the content and leaves the child queued. A later claim runs it. The queue status is the only completion signal.
+Children start only when the model calls the built-in tool `lorn.spawn`. Assistant text that contains a `children` array starts nothing. The parent mode sets `children.enabled`. Empty mode or model lists refuse every child. Config `maxChildDepth` and `maxChildren` are the ceiling. `0` means no children. `treeBudget` `0` means no token cap. A lower level can only lower a ceiling. A rejected child is a tool step whose content is `{"error":"..."}`. Identity on the child is the parent identity. `wait` true runs that child before the tool returns. The tool result is the child's last assistant text, or the child id when `wait` is false.
 
-The parent reads a `children` array from assistant text. That key is separate from `tool_calls`. Each object may set `invocation`, `input`, `mode`, `toolPolicy`, `inheritContext`, `wait`, `model`, `maxLoops`, `compression`, `compressionLimit`, and `usage`. Identity, `entityId`, and `owner` copy from the parent. Depth is not capped. The same queue runs every level. `wait` true claims that child by id. An async driver that cannot claim by id returns `lorn: async driver cannot run a child`.
-
-```sh
-lorn invocation --input '{"children":[{"input":"child-text","mode":"blind","wait":true}]}'
-```
-
-```text
-1424da3b-8631-44c5-8794-506081481a80 completed
-1 echo {"children":[{"input":"child-text","mode":"blind","wait":true}]}
-2  child-text
-```
-
-The second line has an empty model. The step role is `invocation`. Echo made the assistant text equal the children JSON, so the loop started the child during that invocation.
+History is one conversation id plus organization, tenant, and user. The CLI flag `--conversation` defaults to the invocation name, so local chat still shares history. HTTP and MCP with no conversation id start a new conversation.
 
 ## Optional runtime
 
@@ -308,10 +313,10 @@ The runtime keeps the queue moving. It ships in `github.com/Syluxso/lorn/runtime
 | `poll` | Built-in `Poller`. |
 | any `runtime.Register` name | That implementation. The built-in poller is not used. |
 
-`poll` calls `ExecuteOne` in a loop until the process is interrupted.
+`poll` calls `ExecuteNext` in a loop until the process is interrupted.
 
-- Async driver `kafka`: `ExecuteOne` claims by consuming the topic. The loop is the consumer. After an empty fetch it waits 20ms and claims again.
-- Any other async driver, including SQLite: `ExecuteOne` claims one row. After an empty claim it sleeps for `runtime.interval` (default `250ms`).
+- Async driver `kafka`: `ExecuteNext` claims by consuming the topic. The loop is the consumer. After an empty fetch it waits 20ms and claims again.
+- Any other async driver, including SQLite: `ExecuteNext` claims one row. After an empty claim it sleeps for `runtime.interval` (default `250ms`).
 
 ```yaml
 runtime:
@@ -343,7 +348,7 @@ type mine struct{}
 func (mine) Run(ctx context.Context) error { return nil }
 
 runtime.Register("mine", func(cfg lorn.Config, exec runtime.Exec) (runtime.Runtime, error) {
-    return mine{}, nil // exec is lorn.Runtime.ExecuteOne; call it or ignore it
+    return mine{}, nil // exec is lorn.Runtime.ExecuteNext; call it or ignore it
 })
 cfg.Runtime.Driver = "mine"
 ```
@@ -358,7 +363,8 @@ From this repo. Errors print `error: ...` on stderr and the process exits non-ze
 go run ./cmd/lorn --version
 go run ./cmd/lorn invocation --input "hello"
 go run ./cmd/lorn invocation --config lorn.yaml --invocation agent --model echo-override --tool-policy auto --max-loops 4 --input "hello" --trace
-go run ./cmd/lorn run --input "hello"    # same submit as invocation
+go run ./cmd/lorn run --input "hello"
+go run ./cmd/lorn enqueue --input "hello"
 go run ./cmd/lorn serve --addr :8080 --config lorn.yaml
 go run ./cmd/lorn mcp --config lorn.yaml
 go run ./cmd/lorn runtime --config lorn.yaml
@@ -367,8 +373,9 @@ go run ./cmd/lorn runtime --config lorn.yaml
 | Flag | Commands | Default | Meaning |
 | --- | --- | --- | --- |
 | `--config` | all, including `runtime` | none | YAML path. Empty uses defaults. |
-| `--input` | `invocation`, `run` | empty | User text. |
-| `--invocation` | `invocation`, `run` | `agent` | Invocation name in config. |
+| `--input` | `invocation`, `run`, `enqueue` | empty | User text. |
+| `--invocation` | `invocation`, `run`, `enqueue` | `agent` | Invocation name in config. |
+| `--conversation` | `invocation`, `run`, `enqueue` | invocation name | History key. HTTP and MCP mint a new id when this is empty. |
 | `--run` | `invocation`, `run` | empty | Same as `--invocation`, used only when `--invocation` was not set. |
 | `--model` | `invocation`, `run` | empty | Model override for this invocation. |
 | `--mode` | `invocation`, `run` | empty | `chat`, `judge`, `servitor`, or `blind`. |
@@ -382,14 +389,14 @@ go run ./cmd/lorn runtime --config lorn.yaml
 | `--parent` | `invocation`, `run` | empty | Parent invocation id. A child must also set `--mode`. |
 | `--parent-type` | `invocation`, `run` | empty | Defaults to `invocation` when `--parent` is set. |
 | `--inherit-context` | `invocation`, `run` | empty | `true` starts from a snapshot of the parent messages. |
-| `--wait` | `invocation`, `run` | empty | `true` runs this child before the caller continues. The parent loop reads `wait` from `children`. |
+| `--wait` | `invocation`, `run`, `enqueue` | empty | `true` runs this child before the caller continues. |
 | `--trace` | `invocation`, `run` | false | Also print the run id. |
 | `--addr` | `serve` | `:8080` | Listen address. |
 
 `lorn --version` prints:
 
 ```text
-1.0.0
+0.2.0
 ```
 
 `lorn invocation --input "hello"` prints one status line, then one line per step (`seq`, model, content):
@@ -426,7 +433,7 @@ run 15132647-0336-449c-8734-1a24232cf295
 {"status":"UP"}
 ```
 
-`POST /v1/invocations` submits, drains, and returns the invocation. Body fields: `invocation` (default `agent`), `input`, `model`, `mode`, `context`, `maxLoops`, `toolPolicy`, `compression`, `compressionLimit`, `usage`, `entityId`, `owner`, `parentId`, `parentType`, `inheritContext`, `wait`. `maxLoops` `0` or omitted keeps the config value. Empty `toolPolicy` keeps the invocation, then the mode. Empty `compression` and `usage` keep the invocation, then config. `owner` is a string map. Empty owner fields are omitted from the invocation JSON. A non-zero usage object has `input`, `output`, and `total`.
+`POST /v1/invocations` enqueues the invocation, waits for that id, and returns it. Body fields: `invocation` (default `agent`), `input`, `model`, `mode`, `context`, `maxLoops`, `toolPolicy`, `compression`, `compressionLimit`, `usage`, `entityId`, `owner`, `parentId`, `parentType`, `inheritContext`, `wait`. `maxLoops` `0` or omitted keeps the config value. Empty `toolPolicy` keeps the invocation, then the mode. Empty `compression` and `usage` keep the invocation, then config. `owner` is a string map. Empty owner fields are omitted from the invocation JSON. A non-zero usage object has `input`, `output`, and `total`.
 
 Request:
 
@@ -440,9 +447,9 @@ Request:
 {"invocation":{"id":"919656a8-36d2-46ec-a164-05467acae08c","name":"agent","status":"completed","input":"hello","steps":[{"id":"d3ff73e4-c875-4009-8fcd-50b30a65a5cd","seq":1,"name":"reply","role":"assistant","content":"hello","model":"echo"}]}}
 ```
 
-Empty identity fields are omitted. A non-empty submit model adds `"model"` on the invocation object after `"input"`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant`, `tool`, or `invocation`), `content`, `model`. A tool step uses the tool name as `name`. A child step uses role `invocation`. `parentId` and `parentType` appear only when set.
+Empty identity fields are omitted. A non-empty model adds `"model"` on the invocation object after `"input"`. `steps` is always present. Each step has `id`, `seq` (1-based), `name`, `role` (`assistant`, `tool`, or `invocation`), `content`, `model`. A tool step uses the tool name as `name`. A child step uses role `invocation`. `parentId` and `parentType` appear only when set.
 
-`GET /v1/invocations/{id}` returns the same `{"invocation":...}` object. Unknown id is `404` `{"error":"sql: no rows in result set"}` on the SQLite driver.
+`GET /v1/invocations/{id}` returns the same `{"invocation":...}` object. An unknown id, or an id outside the caller scope, is `404` `{"error":"lorn: not found"}`.
 
 `GET /v1/invocations/{id}/trace`
 
@@ -458,13 +465,13 @@ Unknown invocation name is `400`:
 {"error":"lorn: unknown invocation \"missing\""}
 ```
 
-A model error during drain is `502` `{"error":"..."}`.
+A model error during `Await` is `502` `{"error":"..."}`.
 
 ## MCP
 
 One tool: `lorn_invocation`. Protocol `2024-11-05`. Methods: `initialize`, `tools/list`, `tools/call`. Any other method, including `notifications/initialized`, returns JSON-RPC `-32601`. No resources, prompts, or sampling. `capabilities.tools` is `{}`.
 
-Stdio (`lorn mcp`) and `POST /mcp` use the same bodies. HTTP status is `200` for JSON-RPC results and for `-32601`. A bad tool payload is HTTP `400` `{"error":"..."}` with no `jsonrpc` wrapper. Submit failure is HTTP `400`. Drain failure is HTTP `502`. Auth failure on HTTP MCP is HTTP `401` `{"error":"lorn: unauthorized"}`. Stdio MCP does not send `Authorization`.
+Stdio (`lorn mcp`) and `POST /mcp` use the same bodies. HTTP status is `200` for JSON-RPC results and for `-32601`. A bad tool payload is HTTP `400` `{"error":"..."}` with no `jsonrpc` wrapper. An enqueue failure is HTTP `400`. An `Await` failure is HTTP `502`. Auth failure on HTTP MCP is HTTP `401` `{"error":"lorn: unauthorized"}`. Stdio MCP does not send `Authorization`. `POST /v1/invocations` with `"await": false` returns `202` and the id. The body limit defaults to 1 MiB. A larger body is HTTP `413`. The server sets header, read, write, and idle timeouts.
 
 Request `initialize`:
 
@@ -475,7 +482,7 @@ Request `initialize`:
 Response:
 
 ```json
-{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"lorn","version":"1.0.0"}}}
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"lorn","version":"0.2.0"}}}
 ```
 
 Request `tools/list`:
@@ -487,7 +494,7 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Submit one Lorn invocation.","inputSchema":{"properties":{"compression":{"type":"string"},"compressionLimit":{"type":"number"},"context":{"type":"boolean"},"entityId":{"type":"string"},"inheritContext":{"type":"boolean"},"input":{"type":"string"},"invocation":{"type":"string"},"maxLoops":{"type":"number"},"mode":{"type":"string"},"model":{"type":"string"},"owner":{"type":"object"},"parentId":{"type":"string"},"parentType":{"type":"string"},"toolPolicy":{"type":"string"},"usage":{"type":"string"},"wait":{"type":"boolean"}},"required":["input"],"type":"object"},"name":"lorn_invocation"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Enqueue one Lorn invocation.","inputSchema":{"properties":{"compression":{"type":"string"},"compressionLimit":{"type":"number"},"context":{"type":"boolean"},"entityId":{"type":"string"},"inheritContext":{"type":"boolean"},"input":{"type":"string"},"invocation":{"type":"string"},"maxLoops":{"type":"number"},"mode":{"type":"string"},"model":{"type":"string"},"owner":{"type":"object"},"parentId":{"type":"string"},"parentType":{"type":"string"},"toolPolicy":{"type":"string"},"usage":{"type":"string"},"wait":{"type":"boolean"}},"required":["input"],"type":"object"},"name":"lorn_invocation"}]}}
 ```
 
 `input` is required. `invocation` defaults to `agent`. `model` overrides the invocation for this call. `maxLoops` `0` or omitted keeps the config value. `toolPolicy` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the invocation, then the mode. `mode` is `chat`, `judge`, `servitor`, or `blind`. `compression` is `none`, `window`, or a registered name. `usage` is `none`, `provider`, `estimate`, or a registered counter. `owner` is a string map. `parentId`, `parentType`, `inheritContext`, and `wait` are the child fields.
@@ -549,15 +556,18 @@ Ids in examples are real outputs. Each call mints new UUIDs.
 ```go
 cfg, _ := lorn.LoadConfig("lorn.yaml") // "" uses defaults
 rt, _ := lorn.Open(ctx, cfg, nil)       // nil LLM uses the config router
-id, _ := rt.Submit(ctx, lorn.SubmitRequest{Invocation: "agent", Input: "hello", Model: "", ToolPolicy: "auto", MaxLoops: 4})
-_ = rt.Drain(ctx)
-invocation, _ := rt.Get(ctx, id) // public invocation and steps
-tr, _ := rt.Trace(ctx, id)       // internal run; tr.Usage is the token roll-up when usage is on
+id, _ := rt.Enqueue(ctx, lorn.EnqueueRequest{Invocation: "agent", Input: "hello", Model: "", ToolPolicy: "auto", MaxLoops: 4})
+_ = rt.Await(ctx, lorn.Scope{}, id)
+invocation, _ := rt.Get(ctx, lorn.Scope{}, id) // public invocation and steps
+tr, _ := rt.Trace(ctx, lorn.Scope{}, id)       // internal run; tr.Usage is the token roll-up when usage is on
+defer rt.Close()
 ```
 
 `lorn.RegisterCompression` and `lorn.RegisterUsage` add strategies. Call them before the invocation runs. Config `compression.driver` and `usage.driver` select the names. `none` is the default for both.
 
-`rt.Auth = lorn.TokenAuth{Token: "secret", Identity: lorn.Identity{UserID: "u1"}}` turns auth on for HTTP and HTTP MCP. Leave `Auth` nil to skip it. Empty identity is stored as null and omitted from JSON.
+`rt.Auth = lorn.TokenAuth{Token: "secret", Identity: lorn.Identity{UserID: "u1"}}` turns auth on for HTTP and HTTP MCP. `TokenAuth` is for development. It compares every token with `subtle.ConstantTimeCompare`. `Tokens` maps more tokens to identities. Leave `Auth` nil to skip it. With auth on, a caller outside the row's organization, tenant, and user gets `lorn: not found`. HTTP maps that to `404`. `Identity.Operator` reads every row. Empty identity is stored as null and omitted from JSON.
+
+A run stores a lease and `maxAttempts`. The default lease is `30s`. The default attempt cap is `3`. A dead worker's expired lease can be claimed again. Saved tool results are not run twice. A tool implements `RetrySafe() bool` to allow a repeat. The default is not retry-safe. A run past `maxAttempts` ends `failed` with `lorn: lease expired`.
 
 
 ## Roadmap

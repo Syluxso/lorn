@@ -64,7 +64,7 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 		return http.StatusOK, mcpResult(req.ID, map[string]any{
 			"tools": []map[string]any{{
 				"name":        "lorn_invocation",
-				"description": "Submit one Lorn invocation.",
+				"description": "Enqueue one Lorn invocation.",
 				"inputSchema": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -100,16 +100,23 @@ func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization st
 		if err != nil {
 			return http.StatusUnauthorized, map[string]string{"error": err.Error()}
 		}
-		turnID, err := rt.Submit(ctx, SubmitRequest{
-			Invocation: args.Invocation, Input: args.Input, Model: args.Model, Mode: args.Mode, Context: args.Context, MaxLoops: args.MaxLoops, ToolPolicy: args.ToolPolicy, Compression: args.Compression, CompressionLimit: args.CompressionLimit, Usage: args.Usage, EntityID: args.EntityID, Owner: args.Owner, ParentID: args.ParentID, ParentType: args.ParentType, InheritContext: args.InheritContext, Wait: args.Wait, Identity: id,
+		scope := rt.callerScope(id)
+		turnID, err := rt.Enqueue(ctx, EnqueueRequest{
+			Invocation: args.Invocation, Input: args.Input, Model: args.Model, Mode: args.Mode, Context: args.Context, MaxLoops: args.MaxLoops, ToolPolicy: args.ToolPolicy, Compression: args.Compression, CompressionLimit: args.CompressionLimit, Usage: args.Usage, EntityID: args.EntityID, Owner: args.Owner, ParentID: args.ParentID, ParentType: args.ParentType, InheritContext: args.InheritContext, Wait: args.Wait, ConversationID: args.ConversationID, Identity: id,
 		})
 		if err != nil {
 			return http.StatusBadRequest, map[string]string{"error": err.Error()}
 		}
-		if err := rt.Drain(ctx); err != nil {
+		if args.Await != nil && !*args.Await {
+			raw, _ := json.Marshal(map[string]any{"id": turnID})
+			return http.StatusOK, mcpResult(req.ID, map[string]any{
+				"content": []map[string]string{{"type": "text", "text": string(raw)}},
+			})
+		}
+		if err := rt.Await(ctx, scope, turnID); err != nil {
 			return http.StatusBadGateway, map[string]string{"error": err.Error()}
 		}
-		turn, err := rt.Get(ctx, turnID)
+		turn, err := rt.Get(ctx, scope, turnID)
 		if err != nil {
 			return http.StatusInternalServerError, map[string]string{"error": err.Error()}
 		}

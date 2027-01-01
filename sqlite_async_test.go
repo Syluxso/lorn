@@ -39,7 +39,7 @@ func TestRenamesOldRunColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	rec, err := s.Get(ctx, "old")
+	rec, err := s.Get(ctx, Scope{}, "old")
 	if err != nil {
 		t.Fatal(err)
 	}

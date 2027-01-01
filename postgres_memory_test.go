@@ -21,14 +21,15 @@ func TestConfigSelectsPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "via-config"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "via-config"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +57,7 @@ func TestPostgresMemoryDriver(t *testing.T) {
 	if err := mem.AppendStep(ctx, step); err != nil {
 		t.Fatal(err)
 	}
-	got, err := mem.Steps(ctx, turnID)
+	got, err := mem.Steps(ctx, Scope{}, turnID)
 	if err != nil {
 		t.Fatal(err)
 	}

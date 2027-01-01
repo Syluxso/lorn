@@ -15,6 +15,7 @@ func TestAuthCanStayOffOrPlugIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	api := httptest.NewServer(Handler(rt))
 	defer api.Close()
 	res, err := http.Post(api.URL+"/v1/invocations", "application/json", strings.NewReader(`{"input":"open"}`))
@@ -56,6 +57,7 @@ func TestStdioMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	var out bytes.Buffer
 	if err := ServeStdio(context.Background(), rt, in, &out); err != nil {

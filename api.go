@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type turnBody struct {
@@ -25,15 +26,22 @@ type turnBody struct {
 	ParentType       string            `json:"parentType"`
 	InheritContext   *bool             `json:"inheritContext"`
 	Wait             *bool             `json:"wait"`
+	Await            *bool             `json:"await"`
+	ConversationID   string            `json:"conversationId"`
 }
 
 // Handler is the HTTP API. It uses the same Runtime as the CLI and MCP server.
 // A nil Auth accepts every request and stores an empty identity.
 func Handler(rt *Runtime) http.Handler {
 	mux := http.NewServeMux()
+	// body limit is applied below
 	mux.HandleFunc("POST /v1/invocations", func(w http.ResponseWriter, r *http.Request) {
 		var body turnBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			if tooLarge(err) {
+				writeErr(w, http.StatusRequestEntityTooLarge, err)
+				return
+			}
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -42,18 +50,23 @@ func Handler(rt *Runtime) http.Handler {
 			writeErr(w, http.StatusUnauthorized, err)
 			return
 		}
-		turnID, err := rt.Submit(r.Context(), SubmitRequest{
-			Invocation: body.Invocation, Input: body.Input, Model: body.Model, Mode: body.Mode, Context: body.Context, MaxLoops: body.MaxLoops, ToolPolicy: body.ToolPolicy, Compression: body.Compression, CompressionLimit: body.CompressionLimit, Usage: body.Usage, EntityID: body.EntityID, Owner: body.Owner, ParentID: body.ParentID, ParentType: body.ParentType, InheritContext: body.InheritContext, Wait: body.Wait, Identity: id,
+		scope := rt.callerScope(id)
+		turnID, err := rt.Enqueue(r.Context(), EnqueueRequest{
+			Invocation: body.Invocation, Input: body.Input, Model: body.Model, Mode: body.Mode, Context: body.Context, MaxLoops: body.MaxLoops, ToolPolicy: body.ToolPolicy, Compression: body.Compression, CompressionLimit: body.CompressionLimit, Usage: body.Usage, EntityID: body.EntityID, Owner: body.Owner, ParentID: body.ParentID, ParentType: body.ParentType, InheritContext: body.InheritContext, Wait: body.Wait, ConversationID: body.ConversationID, Identity: id,
 		})
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := rt.Drain(r.Context()); err != nil {
+		if body.Await != nil && !*body.Await {
+			writeJSON(w, http.StatusAccepted, map[string]any{"id": turnID})
+			return
+		}
+		if err := rt.Await(r.Context(), scope, turnID); err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
-		turn, err := rt.Get(r.Context(), turnID)
+		turn, err := rt.Get(r.Context(), scope, turnID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -61,11 +74,12 @@ func Handler(rt *Runtime) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"invocation": turn})
 	})
 	mux.HandleFunc("GET /v1/invocations/{id}/trace", func(w http.ResponseWriter, r *http.Request) {
-		if _, err := rt.identify(r); err != nil {
+		id, err := rt.identify(r)
+		if err != nil {
 			writeErr(w, http.StatusUnauthorized, err)
 			return
 		}
-		trace, err := rt.Trace(r.Context(), r.PathValue("id"))
+		trace, err := rt.Trace(r.Context(), rt.callerScope(id), r.PathValue("id"))
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return
@@ -73,11 +87,12 @@ func Handler(rt *Runtime) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"trace": trace})
 	})
 	mux.HandleFunc("GET /v1/invocations/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if _, err := rt.identify(r); err != nil {
+		id, err := rt.identify(r)
+		if err != nil {
 			writeErr(w, http.StatusUnauthorized, err)
 			return
 		}
-		turn, err := rt.Get(r.Context(), r.PathValue("id"))
+		turn, err := rt.Get(r.Context(), rt.callerScope(id), r.PathValue("id"))
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return
@@ -87,7 +102,59 @@ func Handler(rt *Runtime) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "UP"})
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, rt.maxBytes())
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func tooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large")
+}
+
+func (rt *Runtime) maxBytes() int64 {
+	if rt.cfg != nil && rt.cfg.HTTP.MaxBytes > 0 {
+		return rt.cfg.HTTP.MaxBytes
+	}
+	return 1 << 20
+}
+
+func (rt *Runtime) httpTimeouts() (header, read, write, idle time.Duration) {
+	parse := func(raw, fallback string) time.Duration {
+		if strings.TrimSpace(raw) == "" {
+			raw = fallback
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			d, _ = time.ParseDuration(fallback)
+		}
+		return d
+	}
+	cfg := HTTPConfig{}
+	if rt.cfg != nil {
+		cfg = rt.cfg.HTTP
+	}
+	return parse(cfg.HeaderTimeout, "5s"), parse(cfg.ReadTimeout, "15s"), parse(cfg.WriteTimeout, "60s"), parse(cfg.IdleTimeout, "60s")
+}
+
+// HTTPServer returns the API server with header, read, write, and idle timeouts.
+func (rt *Runtime) HTTPServer(addr string, handler http.Handler) *http.Server {
+	if strings.TrimSpace(addr) == "" {
+		addr = ":8080"
+	}
+	if handler == nil {
+		handler = Handler(rt)
+	}
+	header, read, write, idle := rt.httpTimeouts()
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: header,
+		ReadTimeout:       read,
+		WriteTimeout:      write,
+		IdleTimeout:       idle,
+	}
 }
 
 func (rt *Runtime) identify(r *http.Request) (Identity, error) {
@@ -109,5 +176,5 @@ func Serve(rt *Runtime, addr string) error {
 	if strings.TrimSpace(addr) == "" {
 		addr = ":8080"
 	}
-	return http.ListenAndServe(addr, Handler(rt))
+	return rt.HTTPServer(addr, Handler(rt)).ListenAndServe()
 }

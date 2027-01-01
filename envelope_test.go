@@ -35,24 +35,25 @@ func TestContextLoadsPriorTurns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "one"}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "one", ConversationID: "local"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "two"})
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "two", ConversationID: "local"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got := llm.calls[len(llm.calls)-1].Messages
 	if len(got) != 3 || got[0].Content != "one" || got[1].Role != "assistant" || got[2].Content != "two" {
 		t.Fatalf("messages %+v", got)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,24 +69,25 @@ func TestBlindAndContextFalseAreOneShot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "one", Mode: "chat"}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "one", Mode: "chat"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "two", Mode: "blind"})
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "two", Mode: "blind"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got := llm.calls[len(llm.calls)-1].Messages
 	if len(got) != 1 || got[0].Content != "two" {
 		t.Fatalf("blind messages %+v", got)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,11 +95,11 @@ func TestBlindAndContextFalseAreOneShot(t *testing.T) {
 		t.Fatalf("turn %+v", turn)
 	}
 
-	id, err = rt.Submit(ctx, SubmitRequest{Input: "three", Context: boolPtr(false)})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: "three", Context: boolPtr(false)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got = llm.calls[len(llm.calls)-1].Messages
@@ -118,17 +120,18 @@ func TestEnvelopePresetsAndModelOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "ship it", Mode: "judge", Model: "echo-override"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "ship it", Mode: "judge", Model: "echo-override"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if llm.calls[0].Model != "echo-override" || llm.calls[0].Messages[0].Role != "system" {
 		t.Fatalf("call %+v", llm.calls[0])
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,14 +141,14 @@ func TestEnvelopePresetsAndModelOverride(t *testing.T) {
 
 	llm.calls = nil
 	llm.text = "not json"
-	id, err = rt.Submit(ctx, SubmitRequest{Input: "ship it", Mode: "judge"})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: "ship it", Mode: "judge"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err = rt.Get(ctx, id)
+	turn, err = rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,17 +164,18 @@ func TestServitorDoubleGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello", Mode: "servitor"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello", Mode: "servitor"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(llm.calls) != 0 {
 		t.Fatalf("front gate called the model: %+v", llm.calls)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,14 +184,14 @@ func TestServitorDoubleGate(t *testing.T) {
 	}
 
 	raw := `{"envelope":"servitor.v1","intent":"card.claim.v1","payload":{"id":"1"}}`
-	id, err = rt.Submit(ctx, SubmitRequest{Input: raw, Mode: "servitor", Model: "echo-live"})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: raw, Mode: "servitor", Model: "echo-live"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err = rt.Get(ctx, id)
+	turn, err = rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,14 +200,14 @@ func TestServitorDoubleGate(t *testing.T) {
 	}
 
 	llm.text = "free text"
-	id, err = rt.Submit(ctx, SubmitRequest{Input: raw, Mode: "servitor"})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: raw, Mode: "servitor"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err = rt.Get(ctx, id)
+	turn, err = rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +221,8 @@ func TestUnknownEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.Submit(context.Background(), SubmitRequest{Input: "x", Mode: "nope"})
+	t.Cleanup(func() { _ = rt.Close() })
+	_, err = rt.Enqueue(context.Background(), EnqueueRequest{Input: "x", Mode: "nope"})
 	if err == nil || !strings.Contains(err.Error(), `unknown mode "nope"`) {
 		t.Fatalf("got %v", err)
 	}

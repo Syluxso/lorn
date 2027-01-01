@@ -29,15 +29,16 @@ func TestSQLiteTurnAndLiveRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello"})
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +51,7 @@ func TestSQLiteTurnAndLiveRouting(t *testing.T) {
 	if len(turn.Steps) != 2 || turn.Steps[0].Model != "echo-draft" || turn.Steps[1].Model != "echo-review" {
 		t.Fatalf("steps %+v", turn.Steps)
 	}
-	trace, err := rt.Trace(ctx, id)
+	trace, err := rt.Trace(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,14 +62,14 @@ func TestSQLiteTurnAndLiveRouting(t *testing.T) {
 	review := rt.Config().Steps["review"]
 	review.Model = "echo-live"
 	rt.Config().Steps["review"] = review
-	id, err = rt.Submit(ctx, SubmitRequest{Input: "again"})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: "again"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err = rt.Get(ctx, id)
+	turn, err = rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,14 +87,15 @@ func TestTurnNameChoosesModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Invocation: "reviewer", Input: "look"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Invocation: "reviewer", Input: "look"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +104,7 @@ func TestTurnNameChoosesModel(t *testing.T) {
 	}
 }
 
-func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
+func TestEnqueueModelOverrideAndUnsetFallback(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
 	cfg.Invocations["agent"] = InvocationSpec{Model: "echo-turn", Steps: []string{"reply"}}
@@ -111,15 +113,16 @@ func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello", Model: "echo-submit"})
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello", Model: "echo-submit"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,14 +130,14 @@ func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
 		t.Fatalf("override %+v", turn)
 	}
 
-	id, err = rt.Submit(ctx, SubmitRequest{Input: "next"})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: "next"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err = rt.Get(ctx, id)
+	turn, err = rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,14 +151,14 @@ func TestSubmitModelOverrideAndUnsetFallback(t *testing.T) {
 	agent := rt.Config().Invocations["agent"]
 	agent.Model = ""
 	rt.Config().Invocations["agent"] = agent
-	id, err = rt.Submit(ctx, SubmitRequest{Input: "plain"})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: "plain"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err = rt.Get(ctx, id)
+	turn, err = rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +183,7 @@ func TestAPIAndMCPShareTheLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	api := httptest.NewServer(Handler(rt))
 	defer api.Close()
 	res, err := http.Post(api.URL+"/v1/invocations", "application/json", strings.NewReader(`{"input":"from-api"}`))

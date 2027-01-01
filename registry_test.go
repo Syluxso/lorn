@@ -43,15 +43,15 @@ func (m *memAsync) Complete(_ context.Context, id, status, errText string) error
 	return nil
 }
 
-func (m *memAsync) Get(_ context.Context, id string) (RunRecord, error) {
+func (m *memAsync) Get(_ context.Context, scope Scope, id string) (RunRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, rec := range m.recs {
-		if rec.ID == id {
+		if rec.ID == id && scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
 			return rec, nil
 		}
 	}
-	return RunRecord{}, ErrEmpty
+	return RunRecord{}, ErrNotFound
 }
 
 type memStore struct {
@@ -66,12 +66,12 @@ func (m *memStore) AppendStep(_ context.Context, step StepRecord) error {
 	return nil
 }
 
-func (m *memStore) Steps(_ context.Context, turnID string) ([]StepRecord, error) {
+func (m *memStore) Steps(_ context.Context, scope Scope, turnID string) ([]StepRecord, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []StepRecord
 	for _, step := range m.steps {
-		if step.InvocationID == turnID {
+		if step.InvocationID == turnID && (!scope.Limited || scope.Operator || step.UserID == "" || step.UserID == scope.UserID) {
 			out = append(out, step)
 		}
 	}
@@ -91,14 +91,15 @@ func TestCustomDriversSelectedByConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(context.Background(), SubmitRequest{Input: "custom"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(context.Background(), EnqueueRequest{Input: "custom"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(context.Background()); err != nil {
+	if err := rt.ExecuteUntilEmpty(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(context.Background(), id)
+	turn, err := rt.Get(context.Background(), Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}

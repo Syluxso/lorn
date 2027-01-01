@@ -15,7 +15,7 @@ func TestVersion(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(buf.String()) != "1.0.0" {
+	if strings.TrimSpace(buf.String()) != "0.2.0" {
 		t.Fatalf("version %q", buf.String())
 	}
 }
@@ -25,7 +25,7 @@ func TestRunAndServeAreCommands(t *testing.T) {
 	for _, c := range root.Commands() {
 		names[c.Name()] = true
 	}
-	if !names["run"] || !names["serve"] || !names["invocation"] || !names["runtime"] {
+	if !names["run"] || !names["serve"] || !names["invocation"] || !names["enqueue"] || !names["runtime"] {
 		t.Fatalf("commands %v", names)
 	}
 }

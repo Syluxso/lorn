@@ -117,7 +117,20 @@ func (k *Kafka) Claim(ctx context.Context) (RunRecord, error) {
 		if err := json.Unmarshal(rec.Value, &run); err != nil {
 			return RunRecord{}, fmt.Errorf("lorn: kafka claim: %w", err)
 		}
+		k.mu.Lock()
+		prev, seen := k.runs[run.ID]
+		k.mu.Unlock()
+		if seen && (prev.Status == "completed" || prev.Status == "failed") {
+			_ = k.cl.CommitRecords(ctx, rec)
+			continue
+		}
 		run.Status = "running"
+		run.Attempt++
+		run.WorkerID = workerFrom(ctx)
+		if run.LeaseSeconds <= 0 {
+			run.LeaseSeconds = 30
+		}
+		run.LeaseUntil = time.Now().Add(time.Duration(run.LeaseSeconds) * time.Second).Unix()
 		saved := *rec
 		k.mu.Lock()
 		k.runs[run.ID] = run
@@ -165,7 +178,17 @@ func (k *Kafka) SaveUsage(_ context.Context, id string, usage Usage) error {
 }
 
 // Find lists runs this process enqueued that match the owner query.
-func (k *Kafka) Find(_ context.Context, q OwnerQuery) ([]RunRecord, error) {
+func (k *Kafka) Find(_ context.Context, scope Scope, q OwnerQuery) ([]RunRecord, error) {
+	if scope.Limited && !scope.Operator {
+		if q.TenantID != "" && q.TenantID != scope.TenantID {
+			return nil, nil
+		}
+		if q.UserID != "" && q.UserID != scope.UserID {
+			return nil, nil
+		}
+		q.TenantID = scope.TenantID
+		q.UserID = scope.UserID
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	var out []RunRecord
@@ -182,20 +205,90 @@ func (k *Kafka) Find(_ context.Context, q OwnerQuery) ([]RunRecord, error) {
 		if !ownerMatch(rec.Owner, q.Owner) {
 			continue
 		}
+		if !scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
+			continue
+		}
 		out = append(out, rec)
 	}
 	return out, nil
 }
 
 // Get loads a run this process has enqueued.
-func (k *Kafka) Get(ctx context.Context, id string) (RunRecord, error) {
+func (k *Kafka) Get(ctx context.Context, scope Scope, id string) (RunRecord, error) {
 	_ = ctx
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	rec, ok := k.runs[id]
-	if !ok {
-		return RunRecord{}, fmt.Errorf("lorn: run %s not found", id)
+	if !ok || !scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
+		return RunRecord{}, ErrNotFound
 	}
+	return rec, nil
+}
+
+func (k *Kafka) Renew(_ context.Context, id string, until int64) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	rec, ok := k.runs[id]
+	if !ok {
+		return ErrNotFound
+	}
+	rec.LeaseUntil = until
+	k.runs[id] = rec
+	return nil
+}
+
+func (k *Kafka) ChargeTree(_ context.Context, treeID string) (int, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	rec, ok := k.runs[treeID]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	rec.TreeCalls++
+	k.runs[treeID] = rec
+	return rec.TreeCalls, nil
+}
+
+func (k *Kafka) SaveFence(_ context.Context, id, fence string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	rec, ok := k.runs[id]
+	if !ok {
+		return ErrNotFound
+	}
+	rec.TextProtocol = true
+	rec.Fence = fence
+	k.runs[id] = rec
+	return nil
+}
+
+func (k *Kafka) CountChildren(_ context.Context, id string) (int, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	n := 0
+	for _, rec := range k.runs {
+		if rec.ParentID == id {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (k *Kafka) ClaimID(ctx context.Context, id string) (RunRecord, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	rec, ok := k.runs[id]
+	if !ok || rec.Status != "queued" {
+		return RunRecord{}, fmt.Errorf("lorn: child invocation is not queued")
+	}
+	rec.Status = "running"
+	rec.Attempt++
+	rec.WorkerID = workerFrom(ctx)
+	if rec.LeaseSeconds <= 0 {
+		rec.LeaseSeconds = 30
+	}
+	rec.LeaseUntil = time.Now().Add(time.Duration(rec.LeaseSeconds) * time.Second).Unix()
+	k.runs[id] = rec
 	return rec, nil
 }
 

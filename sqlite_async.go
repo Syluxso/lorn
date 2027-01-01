@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -164,6 +165,20 @@ func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 		{"parent_id", "TEXT NOT NULL DEFAULT ''"},
 		{"parent_type", "TEXT NOT NULL DEFAULT ''"},
 		{"inherited", "TEXT NOT NULL DEFAULT ''"},
+		{"conversation_id", "TEXT NOT NULL DEFAULT ''"},
+		{"depth", "INTEGER NOT NULL DEFAULT 0"},
+		{"tree_id", "TEXT NOT NULL DEFAULT ''"},
+		{"tree_calls", "INTEGER NOT NULL DEFAULT 0"},
+		{"max_attempts", "INTEGER NOT NULL DEFAULT 3"},
+		{"lease_seconds", "INTEGER NOT NULL DEFAULT 30"},
+		{"lease_until", "INTEGER NOT NULL DEFAULT 0"},
+		{"worker_id", "TEXT NOT NULL DEFAULT ''"},
+		{"attempt", "INTEGER NOT NULL DEFAULT 0"},
+		{"text_protocol", "INTEGER NOT NULL DEFAULT 0"},
+		{"fence", "TEXT NOT NULL DEFAULT ''"},
+		{"max_child_depth", "INTEGER NOT NULL DEFAULT 0"},
+		{"max_children", "INTEGER NOT NULL DEFAULT 0"},
+		{"tree_budget", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var found string
 		err := s.db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('runs') WHERE name = ?`, col.name).Scan(&found)
@@ -183,33 +198,53 @@ func (s *SQLiteAsync) addRunColumns(ctx context.Context) error {
 // Enqueue inserts a queued run.
 func (s *SQLiteAsync) Enqueue(ctx context.Context, rec RunRecord) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO runs (id, invocation, status, input, model, organization_id, tenant_id, user_id, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, parent_id, parent_type, inherited)
-VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Invocation, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Mode, contextString(rec.Context), rec.MaxLoops, rec.ToolPolicy, rec.EntityID, encodeOwner(rec.Owner), rec.Compression, rec.CompressionLimit, rec.UsageDriver, rec.ParentID, rec.ParentType, encodeMessages(rec.Inherited))
+INSERT INTO runs (id, invocation, status, input, model, organization_id, tenant_id, user_id, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, parent_id, parent_type, inherited, conversation_id, depth, tree_id, tree_calls, max_attempts, lease_seconds, lease_until, worker_id, attempt, text_protocol, fence, max_child_depth, max_children, tree_budget)
+VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Invocation, rec.Input, rec.Model, nullIfEmpty(rec.OrganizationID), nullIfEmpty(rec.TenantID), nullIfEmpty(rec.UserID), rec.Mode, contextString(rec.Context), rec.MaxLoops, rec.ToolPolicy, rec.EntityID, encodeOwner(rec.Owner), rec.Compression, rec.CompressionLimit, rec.UsageDriver, rec.ParentID, rec.ParentType, encodeMessages(rec.Inherited), rec.ConversationID, rec.Depth, rec.TreeID, rec.TreeCalls, rec.MaxAttempts, rec.LeaseSeconds, rec.LeaseUntil, rec.WorkerID, rec.Attempt, boolInt(rec.TextProtocol), rec.Fence, rec.MaxChildDepth, rec.MaxChildren, rec.TreeBudget)
 	if err != nil {
 		return fmt.Errorf("lorn: sqlite enqueue: %w", err)
 	}
 	return nil
 }
 
-// Claim takes the oldest queued run.
+func workerFrom(ctx context.Context) string {
+	id, _ := ctx.Value(workerKey{}).(string)
+	if id == "" {
+		return "worker"
+	}
+	return id
+}
+
+// Claim takes the oldest queued run, or a running run whose lease expired.
+// A row past maxAttempts is failed with "lorn: lease expired".
 func (s *SQLiteAsync) Claim(ctx context.Context) (RunRecord, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return RunRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
+	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `
+UPDATE runs SET status = 'failed', error = 'lorn: lease expired'
+WHERE status = 'running' AND lease_until > 0 AND lease_until < ? AND attempt >= max_attempts`, now); err != nil {
+		return RunRecord{}, err
+	}
 	var id string
 	err = tx.QueryRowContext(ctx, `
-SELECT id FROM runs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1`).Scan(&id)
+SELECT id FROM runs
+WHERE status = 'queued'
+   OR (status = 'running' AND lease_until > 0 AND lease_until < ? AND attempt < max_attempts)
+ORDER BY created_at, id LIMIT 1`, now).Scan(&id)
 	if err == sql.ErrNoRows {
+		if err := tx.Commit(); err != nil {
+			return RunRecord{}, err
+		}
 		return RunRecord{}, ErrEmpty
 	}
 	if err != nil {
 		return RunRecord{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE runs SET status = 'running' WHERE id = ? AND status = 'queued'`, id); err != nil {
+	if err := markRunning(ctx, tx, id, workerFrom(ctx), now); err != nil {
 		return RunRecord{}, err
 	}
 	rec, err := getRun(ctx, tx, id)
@@ -220,6 +255,31 @@ SELECT id FROM runs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1`).Sc
 		return RunRecord{}, err
 	}
 	return rec, nil
+}
+
+func markRunning(ctx context.Context, tx *sql.Tx, id, worker string, now int64) error {
+	var lease int
+	if err := tx.QueryRowContext(ctx, `SELECT lease_seconds FROM runs WHERE id = ?`, id).Scan(&lease); err != nil {
+		return err
+	}
+	if lease <= 0 {
+		lease = 30
+	}
+	until := now + int64(lease)
+	res, err := tx.ExecContext(ctx, `
+UPDATE runs SET status = 'running', lease_until = ?, worker_id = ?, attempt = attempt + 1
+WHERE id = ? AND (status = 'queued' OR status = 'running')`, until, worker, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("lorn: child invocation is not queued")
+	}
+	return nil
 }
 
 // ClaimID marks one queued run running. It does not take a different row.
@@ -229,16 +289,19 @@ func (s *SQLiteAsync) ClaimID(ctx context.Context, id string) (RunRecord, error)
 		return RunRecord{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `UPDATE runs SET status = 'running' WHERE id = ? AND status = 'queued'`, id)
-	if err != nil {
-		return RunRecord{}, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return RunRecord{}, err
-	}
-	if n == 0 {
+	var status string
+	err = tx.QueryRowContext(ctx, `SELECT status FROM runs WHERE id = ?`, id).Scan(&status)
+	if err == sql.ErrNoRows {
 		return RunRecord{}, fmt.Errorf("lorn: child invocation is not queued")
+	}
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if status != "queued" {
+		return RunRecord{}, fmt.Errorf("lorn: child invocation is not queued")
+	}
+	if err := markRunning(ctx, tx, id, workerFrom(ctx), time.Now().Unix()); err != nil {
+		return RunRecord{}, err
 	}
 	rec, err := getRun(ctx, tx, id)
 	if err != nil {
@@ -250,6 +313,35 @@ func (s *SQLiteAsync) ClaimID(ctx context.Context, id string) (RunRecord, error)
 	return rec, nil
 }
 
+// Renew extends the lease for one running invocation.
+func (s *SQLiteAsync) Renew(ctx context.Context, id string, until int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET lease_until = ? WHERE id = ?`, until, id)
+	return err
+}
+
+// ChargeTree adds one model call on the tree root and returns the new count.
+func (s *SQLiteAsync) ChargeTree(ctx context.Context, treeID string) (int, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE runs SET tree_calls = tree_calls + 1 WHERE id = ?`, treeID); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT tree_calls FROM runs WHERE id = ?`, treeID).Scan(&n)
+	return n, err
+}
+
+// SaveFence stores the text-protocol marker for one run.
+func (s *SQLiteAsync) SaveFence(ctx context.Context, id, fence string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET text_protocol = 1, fence = ? WHERE id = ?`, fence, id)
+	return err
+}
+
+// CountChildren counts invocations whose parent is id.
+func (s *SQLiteAsync) CountChildren(ctx context.Context, id string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE parent_id = ?`, id).Scan(&n)
+	return n, err
+}
+
 // Complete marks a run completed or failed.
 func (s *SQLiteAsync) Complete(ctx context.Context, id, status, errText string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE runs SET status = ?, error = ? WHERE id = ?`, status, errText, id)
@@ -257,8 +349,18 @@ func (s *SQLiteAsync) Complete(ctx context.Context, id, status, errText string) 
 }
 
 // Get loads one run.
-func (s *SQLiteAsync) Get(ctx context.Context, id string) (RunRecord, error) {
-	return getRun(ctx, s.db, id)
+func (s *SQLiteAsync) Get(ctx context.Context, scope Scope, id string) (RunRecord, error) {
+	rec, err := getRun(ctx, s.db, id)
+	if err == sql.ErrNoRows {
+		return RunRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return RunRecord{}, err
+	}
+	if !scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
+		return RunRecord{}, ErrNotFound
+	}
+	return rec, nil
 }
 
 type rowQuery interface {
@@ -269,9 +371,12 @@ func getRun(ctx context.Context, q rowQuery, id string) (RunRecord, error) {
 	var rec RunRecord
 	var org, tenant, user sql.NullString
 	var context, owner, inherited string
+	var textProtocol int
 	err := q.QueryRowContext(ctx, `
-SELECT id, invocation, status, input, model, organization_id, tenant_id, user_id, error, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, input_tokens, output_tokens, total_tokens, parent_id, parent_type, inherited
-FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Invocation, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error, &rec.Mode, &context, &rec.MaxLoops, &rec.ToolPolicy, &rec.EntityID, &owner, &rec.Compression, &rec.CompressionLimit, &rec.UsageDriver, &rec.Usage.Input, &rec.Usage.Output, &rec.Usage.Total, &rec.ParentID, &rec.ParentType, &inherited)
+SELECT id, invocation, status, input, model, organization_id, tenant_id, user_id, error, mode, context, max_loops, tool_policy, entity_id, owner, compression, compression_limit, usage_driver, input_tokens, output_tokens, total_tokens, parent_id, parent_type, inherited, conversation_id, depth, tree_id, tree_calls, max_attempts, lease_seconds, lease_until, worker_id, attempt, text_protocol, fence, max_child_depth, max_children, tree_budget
+FROM runs WHERE id = ?`, id).Scan(
+		&rec.ID, &rec.Invocation, &rec.Status, &rec.Input, &rec.Model, &org, &tenant, &user, &rec.Error, &rec.Mode, &context, &rec.MaxLoops, &rec.ToolPolicy, &rec.EntityID, &owner, &rec.Compression, &rec.CompressionLimit, &rec.UsageDriver, &rec.Usage.Input, &rec.Usage.Output, &rec.Usage.Total, &rec.ParentID, &rec.ParentType, &inherited,
+		&rec.ConversationID, &rec.Depth, &rec.TreeID, &rec.TreeCalls, &rec.MaxAttempts, &rec.LeaseSeconds, &rec.LeaseUntil, &rec.WorkerID, &rec.Attempt, &textProtocol, &rec.Fence, &rec.MaxChildDepth, &rec.MaxChildren, &rec.TreeBudget)
 	if err != nil {
 		return RunRecord{}, err
 	}
@@ -281,6 +386,7 @@ FROM runs WHERE id = ?`, id).Scan(&rec.ID, &rec.Invocation, &rec.Status, &rec.In
 	rec.Context = parseContext(context)
 	rec.Owner = decodeOwner(owner)
 	rec.Inherited = decodeMessages(inherited)
+	rec.TextProtocol = textProtocol != 0
 	return rec, nil
 }
 
@@ -291,7 +397,17 @@ func (s *SQLiteAsync) SaveUsage(ctx context.Context, id string, usage Usage) err
 }
 
 // Find lists runs that match the owner query. Empty fields do not filter.
-func (s *SQLiteAsync) Find(ctx context.Context, q OwnerQuery) ([]RunRecord, error) {
+func (s *SQLiteAsync) Find(ctx context.Context, scope Scope, q OwnerQuery) ([]RunRecord, error) {
+	if scope.Limited && !scope.Operator {
+		if q.TenantID != "" && q.TenantID != scope.TenantID {
+			return nil, nil
+		}
+		if q.UserID != "" && q.UserID != scope.UserID {
+			return nil, nil
+		}
+		q.TenantID = scope.TenantID
+		q.UserID = scope.UserID
+	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id FROM runs
 WHERE (? = '' OR tenant_id = ?)
@@ -315,6 +431,9 @@ ORDER BY created_at, id`, q.TenantID, q.TenantID, q.UserID, q.UserID, q.EntityID
 		if !ownerMatch(rec.Owner, q.Owner) {
 			continue
 		}
+		if !scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
+			continue
+		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
@@ -327,6 +446,35 @@ func ownerMatch(have, want map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func encodeCalls(calls []ToolCall) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(calls)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeCalls(raw string) []ToolCall {
+	if raw == "" {
+		return nil
+	}
+	var calls []ToolCall
+	if err := json.Unmarshal([]byte(raw), &calls); err != nil {
+		return nil
+	}
+	return calls
 }
 
 func nullIfEmpty(s string) any {

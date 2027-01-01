@@ -36,24 +36,25 @@ func TestPollerExecutesOneThenStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := core.Submit(ctx, lorn.SubmitRequest{Input: "queued"})
+	t.Cleanup(func() { _ = core.Close() })
+	id, err := core.Enqueue(ctx, lorn.EnqueueRequest{Input: "queued"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	turn, err := core.Get(ctx, id)
+	turn, err := core.Get(ctx, lorn.Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if turn.Status == "completed" {
-		t.Fatal("submit executed the run")
+		t.Fatal("enqueue executed the run")
 	}
-	p := &Poller{Exec: core.ExecuteOne, Async: "sqlite", Interval: 10 * time.Millisecond}
+	p := &Poller{Exec: core.ExecuteNext, Async: "sqlite", Interval: 10 * time.Millisecond}
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- p.Run(runCtx) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		turn, err = core.Get(ctx, id)
+		turn, err = core.Get(ctx, lorn.Scope{}, id)
 		if err == nil && turn.Status == "completed" && len(turn.Steps) == 1 && turn.Steps[0].Content == "queued" {
 			break
 		}
@@ -84,6 +85,11 @@ func TestCustomProcessorReplacesBuiltIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if c, ok := rt.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
+	})
 	if _, ok := rt.(*Poller); ok {
 		t.Fatal("built-in poller was selected")
 	}

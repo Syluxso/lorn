@@ -33,6 +33,20 @@ type RunRecord struct {
 	ParentID         string
 	ParentType       string
 	Inherited        []Message
+	ConversationID   string
+	Depth            int
+	TreeID           string
+	TreeCalls        int
+	MaxAttempts      int
+	LeaseSeconds     int
+	LeaseUntil       int64
+	WorkerID         string
+	Attempt          int
+	TextProtocol     bool
+	Fence            string
+	MaxChildDepth    int
+	MaxChildren      int
+	TreeBudget       int
 }
 
 // StepRecord is one stored model call inside an invocation.
@@ -50,9 +64,11 @@ type StepRecord struct {
 	Usage        Usage
 	ParentID     string
 	ParentType   string
+	ToolCalls    []ToolCall
+	CallID       string
 }
 
-// Invocation is the public view of one submitted invocation and its steps.
+// Invocation is the public view of one enqueued invocation and its steps.
 type Invocation struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
@@ -86,6 +102,8 @@ type Step struct {
 	Usage      Usage             `json:"usage,omitzero"`
 	ParentID   string            `json:"parentId,omitempty"`
 	ParentType string            `json:"parentType,omitempty"`
+	ToolCalls  []ToolCall        `json:"toolCalls,omitempty"`
+	CallID     string            `json:"callId,omitempty"`
 }
 
 // Trace is the internal run for an invocation. Callers ask for it on purpose.
@@ -102,13 +120,13 @@ type Async interface {
 	Enqueue(ctx context.Context, rec RunRecord) error
 	Claim(ctx context.Context) (RunRecord, error)
 	Complete(ctx context.Context, id, status, errText string) error
-	Get(ctx context.Context, id string) (RunRecord, error)
+	Get(ctx context.Context, scope Scope, id string) (RunRecord, error)
 }
 
 // Memory stores steps. It does not decide which model runs.
 type Memory interface {
 	AppendStep(ctx context.Context, step StepRecord) error
-	Steps(ctx context.Context, turnID string) ([]StepRecord, error)
+	Steps(ctx context.Context, scope Scope, id string) ([]StepRecord, error)
 }
 
 // Message is one chat message sent to a model.
@@ -127,9 +145,10 @@ type Completion struct {
 // CompletionResult is the model reply.
 // Usage is set when the provider reports token counts.
 type CompletionResult struct {
-	Text  string
-	Model string
-	Usage Usage
+	Text      string
+	Model     string
+	Usage     Usage
+	ToolCalls []ToolCall
 }
 
 // LLM is one model client. Routing picks the model name. The client sends it.

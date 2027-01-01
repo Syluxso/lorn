@@ -24,19 +24,20 @@ func TestLiveModelRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	rt.Config().Models["live"] = ModelSpec{Driver: "openai", BaseURL: srv.URL, Model: "upstream"}
 	reply := rt.Config().Steps["review"]
 	reply.Model = "live"
 	rt.Config().Steps["review"] = reply
 
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello"})
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}

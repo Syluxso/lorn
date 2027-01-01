@@ -118,6 +118,7 @@ func (c chatLLM) Complete(ctx context.Context, req Completion) (CompletionResult
 			Message struct {
 				Content   string `json:"content"`
 				ToolCalls []struct {
+					ID       string `json:"id"`
 					Function struct {
 						Name      string          `json:"name"`
 						Arguments json.RawMessage `json:"arguments"`
@@ -137,9 +138,9 @@ func (c chatLLM) Complete(ctx context.Context, req Completion) (CompletionResult
 	if len(msg.ToolCalls) > 0 {
 		calls := make([]ToolCall, 0, len(msg.ToolCalls))
 		for _, call := range msg.ToolCalls {
-			calls = append(calls, ToolCall{Name: call.Function.Name, Arguments: decodeArgs(call.Function.Arguments)})
+			calls = append(calls, ToolCall{ID: call.ID, Name: call.Function.Name, Arguments: decodeArgs(call.Function.Arguments)})
 		}
-		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model, Usage: usage}, nil
+		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model, Usage: usage, ToolCalls: calls}, nil
 	}
 	return CompletionResult{Text: msg.Content, Model: req.Model, Usage: usage}, nil
 }
@@ -192,6 +193,7 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 		Content []struct {
 			Type  string          `json:"type"`
 			Text  string          `json:"text"`
+			ID    string          `json:"id"`
 			Name  string          `json:"name"`
 			Input json.RawMessage `json:"input"`
 		} `json:"content"`
@@ -205,7 +207,7 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 	var calls []ToolCall
 	for _, block := range parsed.Content {
 		if block.Type == "tool_use" {
-			calls = append(calls, ToolCall{Name: block.Name, Arguments: decodeArgs(block.Input)})
+			calls = append(calls, ToolCall{ID: block.ID, Name: block.Name, Arguments: decodeArgs(block.Input)})
 		}
 	}
 	usage := Usage{Input: parsed.Usage.InputTokens, Output: parsed.Usage.OutputTokens}
@@ -213,7 +215,7 @@ func (c claudeLLM) Complete(ctx context.Context, req Completion) (CompletionResu
 		usage.Total = usage.Input + usage.Output
 	}
 	if len(calls) > 0 {
-		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model, Usage: usage}, nil
+		return CompletionResult{Text: canonicalToolCalls(calls), Model: req.Model, Usage: usage, ToolCalls: calls}, nil
 	}
 	return CompletionResult{Text: parsed.Content[0].Text, Model: req.Model, Usage: usage}, nil
 }

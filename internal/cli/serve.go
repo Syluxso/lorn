@@ -25,7 +25,7 @@ var serveCmd = &cobra.Command{
 		mux.Handle("/mcp", lorn.MCPHandler(rt))
 		mux.Handle("/", lorn.Handler(rt))
 		log.Printf("lorn listening on %s", addr)
-		return http.ListenAndServe(addr, mux)
+		return rt.HTTPServer(addr, mux).ListenAndServe()
 	},
 }
 

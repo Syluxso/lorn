@@ -92,7 +92,7 @@ func init() {
 	RegisterUsage("estimate", estimateCounter{})
 }
 
-func resolveUsageDriver(cfg *Config, spec InvocationSpec, req SubmitRequest) string {
+func resolveUsageDriver(cfg *Config, spec InvocationSpec, req EnqueueRequest) string {
 	driver := firstNonEmpty(req.Usage, spec.Usage, "")
 	if driver == "" && cfg != nil {
 		driver = cfg.Usage.Driver

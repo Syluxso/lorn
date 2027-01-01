@@ -42,24 +42,33 @@ func submitTurn(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	trace, _ := cmd.Flags().GetBool("trace")
-	return runTurn(configPath, input, name, model, envelope, withContext, maxLoops, toolPolicy, compression, compressionLimit, usageDriver, entityID, parentID, parentType, inherit, wait, trace)
+	conversation, _ := cmd.Flags().GetString("conversation")
+	if !cmd.Flags().Changed("conversation") {
+		conversation = name
+	}
+	waitForResult := cmd.Name() != "enqueue"
+	return runTurn(configPath, input, name, model, envelope, withContext, maxLoops, toolPolicy, compression, compressionLimit, usageDriver, entityID, parentID, parentType, inherit, wait, trace, conversation, waitForResult)
 }
 
-func runTurn(configPath, input, name, model, mode string, withContext *bool, maxLoops int, toolPolicy, compression string, compressionLimit int, usageDriver, entityID, parentID, parentType string, inherit, wait *bool, trace bool) error {
-
+func runTurn(configPath, input, name, model, mode string, withContext *bool, maxLoops int, toolPolicy, compression string, compressionLimit int, usageDriver, entityID, parentID, parentType string, inherit, wait *bool, trace bool, conversation string, waitForResult bool) error {
 	rt, err := openRuntime(configPath)
 	if err != nil {
 		return err
 	}
+	defer rt.Close()
 	ctx := context.Background()
-	id, err := rt.Submit(ctx, lorn.SubmitRequest{Invocation: name, Input: input, Model: model, Mode: mode, Context: withContext, MaxLoops: maxLoops, ToolPolicy: toolPolicy, Compression: compression, CompressionLimit: compressionLimit, Usage: usageDriver, EntityID: entityID, ParentID: parentID, ParentType: parentType, InheritContext: inherit, Wait: wait})
+	id, err := rt.Enqueue(ctx, lorn.EnqueueRequest{Invocation: name, Input: input, Model: model, Mode: mode, Context: withContext, MaxLoops: maxLoops, ToolPolicy: toolPolicy, Compression: compression, CompressionLimit: compressionLimit, Usage: usageDriver, EntityID: entityID, ParentID: parentID, ParentType: parentType, InheritContext: inherit, Wait: wait, ConversationID: conversation})
 	if err != nil {
 		return err
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if !waitForResult {
+		fmt.Println(id)
+		return nil
+	}
+	if err := rt.Await(ctx, lorn.Scope{}, id); err != nil {
 		return err
 	}
-	got, err := rt.Get(ctx, id)
+	got, err := rt.Get(ctx, lorn.Scope{}, id)
 	if err != nil {
 		return err
 	}
@@ -68,7 +77,7 @@ func runTurn(configPath, input, name, model, mode string, withContext *bool, max
 		fmt.Printf("%d %s %s\n", step.Seq, step.Model, step.Content)
 	}
 	if trace {
-		tr, err := rt.Trace(ctx, id)
+		tr, err := rt.Trace(ctx, lorn.Scope{}, id)
 		if err != nil {
 			return err
 		}
@@ -79,18 +88,24 @@ func runTurn(configPath, input, name, model, mode string, withContext *bool, max
 
 var turnCmd = &cobra.Command{
 	Use:   "invocation",
-	Short: "Submit one invocation",
+	Short: "Enqueue one invocation and wait",
 	RunE:  submitTurn,
 }
 
 var runCmd = &cobra.Command{
 	Use:   "run",
-	Short: "Submit one invocation",
+	Short: "Enqueue one invocation and wait",
+	RunE:  submitTurn,
+}
+
+var enqueueCmd = &cobra.Command{
+	Use:   "enqueue",
+	Short: "Enqueue one invocation and print the id",
 	RunE:  submitTurn,
 }
 
 func init() {
-	for _, cmd := range []*cobra.Command{turnCmd, runCmd} {
+	for _, cmd := range []*cobra.Command{turnCmd, runCmd, enqueueCmd} {
 		cmd.Flags().String("config", "", "path to lorn.yaml")
 		cmd.Flags().String("input", "", "user input")
 		cmd.Flags().String("invocation", "agent", "invocation name from config")
@@ -109,5 +124,6 @@ func init() {
 		cmd.Flags().String("inherit-context", "", "true starts from the parent messages")
 		cmd.Flags().String("wait", "", "true runs this child before the caller continues")
 		cmd.Flags().Bool("trace", false, "print the internal run id")
+		cmd.Flags().String("conversation", "", "conversation id; empty uses the invocation name")
 	}
 }

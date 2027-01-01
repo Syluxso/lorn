@@ -14,12 +14,24 @@ const (
 
 // Mode is a named preset for one invocation. It fills defaults. It does not add a second loop.
 type Mode struct {
-	Context    *bool    `yaml:"context" json:"context,omitempty"`
-	System     string   `yaml:"system" json:"system,omitempty"`
-	Tools      []string `yaml:"tools" json:"tools,omitempty"`
-	Output     string   `yaml:"output" json:"output,omitempty"`
-	Model      string   `yaml:"model" json:"model,omitempty"`
-	ToolPolicy string   `yaml:"toolPolicy" json:"toolPolicy,omitempty"`
+	Context    *bool          `yaml:"context" json:"context,omitempty"`
+	System     string         `yaml:"system" json:"system,omitempty"`
+	Tools      []string       `yaml:"tools" json:"tools,omitempty"`
+	Output     string         `yaml:"output" json:"output,omitempty"`
+	Model      string         `yaml:"model" json:"model,omitempty"`
+	ToolPolicy string         `yaml:"toolPolicy" json:"toolPolicy,omitempty"`
+	Children   ChildrenConfig `yaml:"children" json:"children,omitempty"`
+}
+
+// ChildrenConfig is the mode gate for lorn.spawn.
+// Enabled must be true. Empty mode or model lists refuse every child.
+type ChildrenConfig struct {
+	Enabled        bool     `yaml:"enabled" json:"enabled,omitempty"`
+	Modes          []string `yaml:"modes" json:"modes,omitempty"`
+	Models         []string `yaml:"models" json:"models,omitempty"`
+	MaxDepth       int      `yaml:"maxDepth" json:"maxDepth,omitempty"`
+	MaxChildren    int      `yaml:"maxChildren" json:"maxChildren,omitempty"`
+	InheritContext *bool    `yaml:"inheritContext" json:"inheritContext,omitempty"`
 }
 
 // BuiltinModes returns Chat, Judge, Servitor, and Blind.
@@ -76,16 +88,19 @@ func mergeMode(base, over Mode) Mode {
 	if over.Model != "" {
 		base.Model = over.Model
 	}
+	if over.Children.Enabled || over.Children.Modes != nil || over.Children.Models != nil || over.Children.InheritContext != nil || over.Children.MaxDepth != 0 || over.Children.MaxChildren != 0 {
+		base.Children = over.Children
+	}
 	return base
 }
 
 // ContextStore keeps prior messages for turns with context enabled.
 type ContextStore interface {
-	Prior(ctx context.Context, tenant, turnName, exceptInvocationID string) ([]Message, error)
-	Remember(ctx context.Context, tenant, turnName, turnID string, msgs []Message) error
+	Prior(ctx context.Context, scope Scope, conversationID, exceptInvocationID string) ([]Message, error)
+	Remember(ctx context.Context, scope Scope, conversationID, turnID string, msgs []Message) error
 }
 
-func (rt *Runtime) modeAndContext(spec InvocationSpec, req SubmitRequest) (string, bool, error) {
+func (rt *Runtime) modeAndContext(spec InvocationSpec, req EnqueueRequest) (string, bool, error) {
 	name := req.Mode
 	if req.ParentID == "" {
 		name = firstNonEmpty(req.Mode, spec.Mode)

@@ -56,11 +56,14 @@ func lookupTool(name string) (Tool, bool) {
 
 // visibleTools lists registered tools the envelope allows.
 // An empty allow list means every registered tool. Names are sorted.
-func visibleTools(allow []string) []ToolDef {
+func visibleTools(allow []string, childrenOn bool) []ToolDef {
 	toolMu.Lock()
 	defer toolMu.Unlock()
 	names := make([]string, 0, len(tools))
 	for name := range tools {
+		if name == "lorn.spawn" && !childrenOn {
+			continue
+		}
 		if len(allow) > 0 && !contains(allow, name) {
 			continue
 		}

@@ -64,7 +64,7 @@ func (w WindowCompression) Compact(_ context.Context, msgs []Message) ([]Message
 	return out, nil
 }
 
-func resolveCompression(cfg *Config, spec InvocationSpec, req SubmitRequest) (string, int) {
+func resolveCompression(cfg *Config, spec InvocationSpec, req EnqueueRequest) (string, int) {
 	driver := firstNonEmpty(req.Compression, spec.Compression.Driver)
 	limit := req.CompressionLimit
 	if limit == 0 {

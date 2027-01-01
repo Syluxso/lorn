@@ -20,7 +20,7 @@ func (s *scriptLLM) Complete(_ context.Context, req Completion) (CompletionResul
 		text = s.texts[s.i]
 		s.i++
 	}
-	return CompletionResult{Text: text, Model: req.Model}, nil
+	return CompletionResult{Text: text, Model: req.Model, ToolCalls: parseToolCalls(text)}, nil
 }
 
 type countTool struct {
@@ -60,17 +60,18 @@ func TestToolLoopCallsRegisteredTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "auto", MaxLoops: 2})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", ToolPolicy: "auto", MaxLoops: 2, ConversationID: "c"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if tool.calls() != 1 {
 		t.Fatalf("calls = %d", tool.calls())
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,10 +102,10 @@ func TestToolLoopCallsRegisteredTool(t *testing.T) {
 
 	next := &captureLLM{text: "later"}
 	rt.llm = next
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "again"}); err != nil {
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "again", ConversationID: "c"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sawTool = false
@@ -126,17 +127,18 @@ func TestMaxLoopsOneSkipsTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", MaxLoops: 1})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", MaxLoops: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if tool.calls() != 0 {
 		t.Fatalf("calls = %d", tool.calls())
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,11 +158,12 @@ func TestEnvelopeToolAllowList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Mode: "chat", MaxLoops: 2})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", Mode: "chat", MaxLoops: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if tool.calls() != 0 {
@@ -169,7 +172,7 @@ func TestEnvelopeToolAllowList(t *testing.T) {
 	if len(llm.calls) < 1 || len(llm.calls[0].Tools) != 1 || llm.calls[0].Tools[0].Name != "add-deny" {
 		t.Fatalf("offered %+v", llm.calls)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,18 +188,19 @@ func TestCustomLoopReplacesDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	rt.Loop = stopLoop{}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "skip"})
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "skip"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if len(llm.calls) != 0 {
 		t.Fatalf("model calls = %d", len(llm.calls))
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +215,7 @@ func (stopLoop) Run(ctx context.Context, rt *Runtime, rec RunRecord) error {
 	return rt.Finish(ctx, rec.ID, "completed", "")
 }
 
-func TestSubmitToolPolicyWins(t *testing.T) {
+func TestEnqueueToolPolicyWins(t *testing.T) {
 	ctx := context.Background()
 	tool := registerCountTool(t, "add-mode")
 	llm := &scriptLLM{texts: []string{`{"tool_calls":[{"name":"add-mode","arguments":{}}]}`, "done"}}
@@ -222,10 +226,11 @@ func TestSubmitToolPolicyWins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Mode: "chat", ToolPolicy: "auto", MaxLoops: 2}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", Mode: "chat", ToolPolicy: "auto", MaxLoops: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if tool.calls() != 1 {
@@ -244,10 +249,11 @@ func TestTurnToolPolicyBeatsEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", Mode: "chat"}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", Mode: "chat"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if tool.calls() != 0 || len(llm.calls[0].Tools) != 0 {
@@ -261,7 +267,8 @@ func TestUnknownToolPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "sideways"})
+	t.Cleanup(func() { _ = rt.Close() })
+	_, err = rt.Enqueue(ctx, EnqueueRequest{Input: "sum", ToolPolicy: "sideways"})
 	if err == nil || !strings.Contains(err.Error(), `unknown tool policy "sideways"`) {
 		t.Fatal(err)
 	}
@@ -275,18 +282,19 @@ func TestRequiredToolPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "required"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", ToolPolicy: "required"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = rt.Drain(ctx)
+	err = rt.ExecuteUntilEmpty(ctx)
 	if err == nil || !strings.Contains(err.Error(), "got no tool call") {
 		t.Fatal(err)
 	}
 	if tool.calls() != 0 {
 		t.Fatalf("calls = %d", tool.calls())
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,11 +304,11 @@ func TestRequiredToolPolicy(t *testing.T) {
 
 	bare := &scriptLLM{texts: []string{"plain"}}
 	rt.llm = bare
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "required"}); err != nil {
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", ToolPolicy: "required"}); err != nil {
 		t.Fatal(err)
 	}
 	UnregisterTool("add-req")
-	err = rt.Drain(ctx)
+	err = rt.ExecuteUntilEmpty(ctx)
 	if err == nil || !strings.Contains(err.Error(), "needs a tool") {
 		t.Fatal(err)
 	}
@@ -318,10 +326,11 @@ func TestSequentialAndParallelModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "sequential", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", ToolPolicy: "sequential", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if seqTool.calls() != 1 {
@@ -341,10 +350,10 @@ func TestSequentialAndParallelModes(t *testing.T) {
 	parTool := registerCountTool(t, "add-many")
 	parLLM := &scriptLLM{texts: []string{payload, "done"}}
 	rt.llm = parLLM
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "parallel", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", ToolPolicy: "parallel", MaxLoops: 2, Context: boolPtr(false)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if parTool.calls() != 2 {
@@ -369,10 +378,11 @@ func TestMaxLoopsCapsToolFollowUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "sum", ToolPolicy: "auto", MaxLoops: 1}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "sum", ToolPolicy: "auto", MaxLoops: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if tool.calls() != 0 || len(llm.calls) != 1 || len(llm.calls[0].Tools) != 1 {

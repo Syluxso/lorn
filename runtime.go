@@ -2,21 +2,26 @@ package lorn
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
 
 // Runtime is the agent loop. API, MCP, and CLI all call this type.
 type Runtime struct {
-	cfg   *Config
-	async Async
-	mem   Memory
-	llm   LLM
-	Auth  Auth
-	Loop  Loop
+	cfg      *Config
+	async    Async
+	mem      Memory
+	llm      LLM
+	workerID string
+	Auth     Auth
+	Loop     Loop
 }
 
 // Open builds a runtime from config. A nil LLM uses Echo.
@@ -30,13 +35,28 @@ func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	rt := &Runtime{cfg: &cfg, async: async, mem: mem, Loop: DefaultLoop{}}
+	rt := &Runtime{cfg: &cfg, async: async, mem: mem, Loop: DefaultLoop{}, workerID: uuid.NewString()}
 	if llm == nil {
 		llm = Router{cfg: rt.cfg, client: http.DefaultClient}
 	}
 	rt.llm = llm
 	rt.cfg.Modes = mergeModes(BuiltinModes(), rt.cfg.Modes)
+	RegisterTool(spawnTool{rt: rt})
 	return rt, nil
+}
+
+// Close closes the queue and the memory store when they implement io.Closer.
+func (rt *Runtime) Close() error {
+	var err error
+	if c, ok := rt.async.(io.Closer); ok {
+		err = c.Close()
+	}
+	if c, ok := rt.mem.(io.Closer); ok {
+		if e := c.Close(); err == nil {
+			err = e
+		}
+	}
+	return err
 }
 
 // Config returns the live config. Callers may change model names on it.
@@ -81,8 +101,8 @@ func openMemory(ctx context.Context, cfg DriverConfig) (Memory, error) {
 	}
 }
 
-// SubmitRequest starts one invocation.
-type SubmitRequest struct {
+// EnqueueRequest starts one invocation.
+type EnqueueRequest struct {
 	Invocation       string
 	Input            string
 	Model            string
@@ -101,17 +121,38 @@ type SubmitRequest struct {
 	InheritContext   *bool
 	Wait             *bool
 	ParentMessages   []Message
+	ConversationID   string
+	MaxChildDepth    int
+	MaxChildren      int
+	TreeBudget       int
+	LeaseSeconds     int
+	MaxAttempts      int
 }
 
-// Submit enqueues an invocation. It does not execute it. Call Drain to execute the queue.
+// Enqueue queues an invocation. It does not execute it.
 // The returned id is the invocation id. The internal run uses the same id.
-func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error) {
+func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, error) {
 	name := req.Invocation
 	if name == "" {
 		name = "agent"
 	}
-	if req.ParentID != "" && strings.TrimSpace(req.ParentType) == "" {
-		req.ParentType = "invocation"
+	var parent *RunRecord
+	if req.ParentID != "" {
+		if strings.TrimSpace(req.ParentType) == "" {
+			req.ParentType = "invocation"
+		}
+		if strings.TrimSpace(req.Mode) == "" {
+			return "", fmt.Errorf("lorn: child invocation needs a mode")
+		}
+		prec, err := rt.async.Get(ctx, Scope{}, req.ParentID)
+		if err != nil {
+			return "", err
+		}
+		parent = &prec
+		req.Identity = Identity{OrganizationID: prec.OrganizationID, TenantID: prec.TenantID, UserID: prec.UserID}
+		if err := rt.limitChild(ctx, prec, &req); err != nil {
+			return "", err
+		}
 	}
 	spec, ok := rt.cfg.Invocations[name]
 	if !ok {
@@ -137,7 +178,7 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	var inherited []Message
 	if req.InheritContext != nil && *req.InheritContext {
 		inherited = append([]Message(nil), req.ParentMessages...)
-		if inherited == nil && req.ParentID != "" {
+		if len(inherited) == 0 && req.ParentID != "" {
 			var err error
 			inherited, err = rt.parentSnapshot(ctx, req.ParentID)
 			if err != nil {
@@ -145,8 +186,46 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 			}
 		}
 	}
+	depthCeil := rt.cfg.MaxChildDepth
+	childCeil := rt.cfg.MaxChildren
+	budgetCeil := rt.cfg.TreeBudget
+	if parent != nil {
+		depthCeil = parent.MaxChildDepth
+		childCeil = parent.MaxChildren
+		budgetCeil = parent.TreeBudget
+	}
+	maxChildDepth, err := chainLimit(depthCeil, []int{spec.MaxChildDepth, env.Children.MaxDepth, req.MaxChildDepth}, false)
+	if err != nil {
+		return "", err
+	}
+	maxChildren, err := chainLimit(childCeil, []int{spec.MaxChildren, env.Children.MaxChildren, req.MaxChildren}, false)
+	if err != nil {
+		return "", err
+	}
+	treeBudget, err := chainLimit(budgetCeil, []int{spec.TreeBudget, req.TreeBudget}, true)
+	if err != nil {
+		return "", err
+	}
+	leaseSeconds, maxAttempts, err := rt.leaseLimits(req)
+	if err != nil {
+		return "", err
+	}
+	conversation := req.ConversationID
+	if conversation == "" {
+		conversation = uuid.NewString()
+	}
+	id := uuid.NewString()
+	depth := 0
+	treeID := id
+	if parent != nil {
+		depth = parent.Depth + 1
+		treeID = parent.TreeID
+		if treeID == "" {
+			treeID = parent.ID
+		}
+	}
 	rec := RunRecord{
-		ID:               uuid.NewString(),
+		ID:               id,
 		Invocation:       name,
 		Input:            req.Input,
 		Model:            req.Model,
@@ -165,6 +244,14 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 		ParentID:         req.ParentID,
 		ParentType:       req.ParentType,
 		Inherited:        inherited,
+		ConversationID:   conversation,
+		Depth:            depth,
+		TreeID:           treeID,
+		MaxAttempts:      maxAttempts,
+		LeaseSeconds:     leaseSeconds,
+		MaxChildDepth:    maxChildDepth,
+		MaxChildren:      maxChildren,
+		TreeBudget:       treeBudget,
 	}
 	if err := rt.async.Enqueue(ctx, rec); err != nil {
 		return "", err
@@ -172,10 +259,11 @@ func (rt *Runtime) Submit(ctx context.Context, req SubmitRequest) (string, error
 	return rec.ID, nil
 }
 
-// ExecuteOne claims and executes one queued run.
+// ExecuteNext claims and executes one queued run.
 // It returns ErrEmpty when the queue has nothing to claim.
 // It does not loop and it does not start a background process.
-func (rt *Runtime) ExecuteOne(ctx context.Context) error {
+func (rt *Runtime) ExecuteNext(ctx context.Context) error {
+	ctx = context.WithValue(ctx, workerKey{}, rt.workerID)
 	rec, err := rt.async.Claim(ctx)
 	if err != nil {
 		return err
@@ -187,11 +275,62 @@ func (rt *Runtime) ExecuteOne(ctx context.Context) error {
 	return nil
 }
 
-// Drain executes queued runs until the queue is empty.
-// The caller asked for this pass. It returns when the queue is empty.
-func (rt *Runtime) Drain(ctx context.Context) error {
+// Await runs one invocation and waits until it finishes.
+// It does not claim any other invocation.
+func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
+	ctx = context.WithValue(ctx, workerKey{}, rt.workerID)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
-		err := rt.ExecuteOne(ctx)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rec, err := rt.async.Get(ctx, scope, id)
+		if err != nil {
+			return err
+		}
+		switch rec.Status {
+		case "completed":
+			return nil
+		case "failed":
+			if rec.Error == "" {
+				return fmt.Errorf("lorn: invocation failed")
+			}
+			return fmt.Errorf("%s", rec.Error)
+		case "queued":
+			type byID interface {
+				ClaimID(context.Context, string) (RunRecord, error)
+			}
+			claimer, ok := rt.async.(byID)
+			if !ok {
+				return fmt.Errorf("lorn: async driver cannot run one invocation")
+			}
+			claimed, err := claimer.ClaimID(ctx, id)
+			if err != nil {
+				if time.Now().After(deadline) {
+					return fmt.Errorf("lorn: invocation did not finish")
+				}
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+			if err := rt.execute(ctx, claimed); err != nil {
+				_ = rt.async.Complete(ctx, id, "failed", err.Error())
+				return err
+			}
+			return nil
+		default:
+			if time.Now().After(deadline) {
+				return fmt.Errorf("lorn: invocation did not finish")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// ExecuteUntilEmpty executes queued runs until the queue is empty.
+// The worker asks for this pass. It returns when the queue is empty.
+func (rt *Runtime) ExecuteUntilEmpty(ctx context.Context) error {
+	for {
+		err := rt.ExecuteNext(ctx)
 		if err == ErrEmpty {
 			return nil
 		}
@@ -202,12 +341,12 @@ func (rt *Runtime) Drain(ctx context.Context) error {
 }
 
 // Get loads an invocation and its steps. It does not return the internal run.
-func (rt *Runtime) Get(ctx context.Context, id string) (Invocation, error) {
-	rec, err := rt.async.Get(ctx, id)
+func (rt *Runtime) Get(ctx context.Context, scope Scope, id string) (Invocation, error) {
+	rec, err := rt.async.Get(ctx, scope, id)
 	if err != nil {
 		return Invocation{}, err
 	}
-	stored, err := rt.mem.Steps(ctx, id)
+	stored, err := rt.mem.Steps(ctx, scope, id)
 	if err != nil {
 		return Invocation{}, err
 	}
@@ -217,7 +356,7 @@ func (rt *Runtime) Get(ctx context.Context, id string) (Invocation, error) {
 		steps = append(steps, Step{
 			ID: s.ID, Seq: s.Seq, Name: s.Name, Role: s.Role, Content: s.Content, Model: s.Model,
 			UserID: s.UserID, EntityID: s.EntityID, Owner: s.Owner, Usage: s.Usage,
-			ParentID: rec.ParentID, ParentType: rec.ParentType,
+			ParentID: rec.ParentID, ParentType: rec.ParentType, ToolCalls: s.ToolCalls, CallID: s.CallID,
 		})
 		used = addUsage(used, s.Usage)
 	}
@@ -252,8 +391,8 @@ func publicContext(v *bool) *bool {
 }
 
 // Trace loads the internal run for an invocation.
-func (rt *Runtime) Trace(ctx context.Context, id string) (Trace, error) {
-	rec, err := rt.async.Get(ctx, id)
+func (rt *Runtime) Trace(ctx context.Context, scope Scope, id string) (Trace, error) {
+	rec, err := rt.async.Get(ctx, scope, id)
 	if err != nil {
 		return Trace{}, err
 	}
@@ -269,21 +408,21 @@ type OwnerQuery struct {
 }
 
 // Find returns invocations whose stored owner matches the query.
-func (rt *Runtime) Find(ctx context.Context, q OwnerQuery) ([]Invocation, error) {
+func (rt *Runtime) Find(ctx context.Context, scope Scope, q OwnerQuery) ([]Invocation, error) {
 	type finder interface {
-		Find(context.Context, OwnerQuery) ([]RunRecord, error)
+		Find(context.Context, Scope, OwnerQuery) ([]RunRecord, error)
 	}
 	list, ok := rt.async.(finder)
 	if !ok {
 		return nil, fmt.Errorf("lorn: async driver cannot list runs")
 	}
-	recs, err := list.Find(ctx, q)
+	recs, err := list.Find(ctx, scope, q)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]Invocation, 0, len(recs))
 	for _, rec := range recs {
-		turn, err := rt.Get(ctx, rec.ID)
+		turn, err := rt.Get(ctx, scope, rec.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -326,9 +465,10 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	if len(rec.Inherited) > 0 {
 		messages = append(messages, rec.Inherited...)
 	}
+	hist := Scope{OrganizationID: rec.OrganizationID, TenantID: rec.TenantID, UserID: rec.UserID}
 	if withContext {
 		if store, ok := rt.mem.(ContextStore); ok {
-			prior, err := store.Prior(ctx, rec.TenantID, rec.Invocation, rec.ID)
+			prior, err := store.Prior(ctx, hist, rec.ConversationID, rec.ID)
 			if err != nil {
 				return err
 			}
@@ -350,109 +490,112 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 		remembered = append(remembered, Message{Role: "user", Content: rec.Input})
 	}
 	maxLoops := maxLoopsFor(rt.cfg, rec)
+	if rec.Attempt > 1 {
+		saved, err := rt.mem.Steps(ctx, Scope{}, rec.ID)
+		if err != nil {
+			return err
+		}
+		if len(saved) > 0 {
+			return rt.resumeSaved(ctx, rec, env, names, messages, remembered, saved, withContext, maxLoops, hist)
+		}
+	}
 	seq := 1
 	var roll Usage
 	for i, name := range names {
-		step := rt.cfg.Steps[name]
-		callMessages := messages
-		if step.System != "" {
-			callMessages = append(append([]Message{}, messages...), Message{Role: "system", Content: step.System})
+		var stop bool
+		seq, roll, stop, err = rt.modelPass(ctx, rec, env, name, i == len(names)-1, &messages, &remembered, withContext, seq, roll, maxLoops)
+		if err != nil {
+			return err
 		}
-		model := firstNonEmpty(rec.Model, step.Model, spec.Model, env.Model, "echo")
-		var defs []ToolDef
-		if i == len(names)-1 && rec.ToolPolicy != "" && rec.ToolPolicy != "none" {
-			defs = visibleTools(env.Tools)
-			if len(defs) == 0 && rec.ToolPolicy == "required" {
-				return fmt.Errorf("lorn: tool policy required needs a tool")
-			}
+		if stop {
+			break
+		}
+	}
+	return rt.finishRun(ctx, rec, hist, withContext, remembered, roll)
+}
+
+func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name string, last bool, messages *[]Message, remembered *[]Message, withContext bool, seq int, roll Usage, maxLoops int) (int, Usage, bool, error) {
+	spec := rt.cfg.Invocations[rec.Invocation]
+	step := rt.cfg.Steps[name]
+	model := firstNonEmpty(rec.Model, step.Model, spec.Model, env.Model, "echo")
+	if err := rt.prepareFence(ctx, &rec, model); err != nil {
+		return seq, roll, false, err
+	}
+	var defs []ToolDef
+	if last && rec.ToolPolicy != "" && rec.ToolPolicy != "none" {
+		defs = visibleTools(env.Tools, env.Children.Enabled)
+		if len(defs) == 0 && rec.ToolPolicy == "required" {
+			return seq, roll, false, fmt.Errorf("lorn: tool policy required needs a tool")
+		}
+	}
+	loops := 0
+	for {
+		ok, err := rt.allowModel(ctx, rec)
+		if err != nil {
+			return seq, roll, false, err
+		}
+		if !ok {
+			return seq, roll, true, nil
+		}
+		rt.renewLease(ctx, rec)
+		callMessages := *messages
+		if step.System != "" {
+			callMessages = append(append([]Message{}, *messages...), Message{Role: "system", Content: step.System})
+		}
+		if rec.TextProtocol && rec.Fence != "" {
+			callMessages = append(callMessages, Message{Role: "system", Content: "Emit tool calls only between <<" + rec.Fence + ">> and <</" + rec.Fence + ">>."})
 		}
 		call := Completion{Model: model, Messages: callMessages, Tools: defs}
 		out, err := rt.llm.Complete(ctx, call)
 		if err != nil {
-			return err
+			return seq, roll, false, err
 		}
+		loops++
 		text, err := shapeOutput(env, out.Text)
 		if err != nil {
-			return err
+			return seq, roll, false, err
 		}
-		messages = append(messages, Message{Role: "assistant", Content: text})
+		calls := assignCallIDs(callsFromResult(rec, out))
+		if text == "" && len(calls) > 0 {
+			text = canonicalToolCalls(calls)
+		}
+		*messages = append(*messages, Message{Role: "assistant", Content: text})
 		if withContext {
-			remembered = append(remembered, Message{Role: "assistant", Content: text})
+			*remembered = append(*remembered, Message{Role: "assistant", Content: text})
 		}
 		used, err := rt.recordStep(ctx, rec, StepRecord{
-			ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
+			ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model, ToolCalls: calls,
 		}, call, out, true)
 		if err != nil {
-			return err
+			return seq, roll, false, err
 		}
 		roll = addUsage(roll, used)
 		seq++
-		seq, err = rt.spawnChildren(ctx, rec, text, messages, seq)
-		if err != nil {
-			return err
+		if len(defs) == 0 || len(calls) == 0 {
+			if rec.ToolPolicy == "required" && last && loops == 1 && len(calls) == 0 {
+				return seq, roll, false, fmt.Errorf("lorn: tool policy required got no tool call")
+			}
+			return seq, roll, false, nil
 		}
-		if len(defs) > 0 {
-			calls := parseToolCalls(text)
-			loops := 1
-			if rec.ToolPolicy == "required" && len(calls) == 0 {
-				return fmt.Errorf("lorn: tool policy required got no tool call")
+		if loops >= maxLoops {
+			return seq, roll, false, nil
+		}
+		toolCtx := context.WithValue(ctx, loopKey{}, loopState{rec: rec, messages: *messages, remaining: maxLoops - loops})
+		for _, res := range callTools(toolCtx, calls, env.Tools, rec.ToolPolicy) {
+			content := toolResultText(res)
+			msg := Message{Role: "tool", Content: content}
+			*messages = append(*messages, msg)
+			if withContext {
+				*remembered = append(*remembered, msg)
 			}
-			for len(calls) > 0 && loops < maxLoops {
-				for _, res := range callTools(ctx, calls, env.Tools, rec.ToolPolicy) {
-					content := toolResultText(res)
-					msg := Message{Role: "tool", Content: content}
-					messages = append(messages, msg)
-					if withContext {
-						remembered = append(remembered, msg)
-					}
-					if _, err := rt.recordStep(ctx, rec, StepRecord{
-						ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: res.Name, Role: "tool", Content: content, Model: model,
-					}, Completion{}, CompletionResult{}, false); err != nil {
-						return err
-					}
-					seq++
-				}
-				call = Completion{Model: model, Messages: messages, Tools: defs}
-				out, err = rt.llm.Complete(ctx, call)
-				if err != nil {
-					return err
-				}
-				text, err = shapeOutput(env, out.Text)
-				if err != nil {
-					return err
-				}
-				messages = append(messages, Message{Role: "assistant", Content: text})
-				if withContext {
-					remembered = append(remembered, Message{Role: "assistant", Content: text})
-				}
-				used, err = rt.recordStep(ctx, rec, StepRecord{
-					ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: name, Role: "assistant", Content: text, Model: out.Model,
-				}, call, out, true)
-				if err != nil {
-					return err
-				}
-				roll = addUsage(roll, used)
-				seq++
-				seq, err = rt.spawnChildren(ctx, rec, text, messages, seq)
-				if err != nil {
-					return err
-				}
-				loops++
-				calls = parseToolCalls(text)
+			if _, err := rt.recordStep(ctx, rec, StepRecord{
+				ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: res.Name, Role: "tool", Content: content, Model: model, CallID: res.ID,
+			}, Completion{}, CompletionResult{}, false); err != nil {
+				return seq, roll, false, err
 			}
+			seq++
 		}
 	}
-	if withContext {
-		if store, ok := rt.mem.(ContextStore); ok {
-			if err := store.Remember(ctx, rec.TenantID, rec.Invocation, rec.ID, remembered); err != nil {
-				return err
-			}
-		}
-	}
-	if err := saveRunUsage(ctx, rt.async, rec.ID, roll); err != nil {
-		return err
-	}
-	return rt.async.Complete(ctx, rec.ID, "completed", "")
 }
 
 func (rt *Runtime) recordStep(ctx context.Context, rec RunRecord, step StepRecord, call Completion, out CompletionResult, count bool) (Usage, error) {
@@ -504,4 +647,222 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func (rt *Runtime) finishRun(ctx context.Context, rec RunRecord, hist Scope, withContext bool, remembered []Message, roll Usage) error {
+	if withContext {
+		if store, ok := rt.mem.(ContextStore); ok {
+			if err := store.Remember(ctx, hist, rec.ConversationID, rec.ID, remembered); err != nil {
+				return err
+			}
+		}
+	}
+	if err := saveRunUsage(ctx, rt.async, rec.ID, roll); err != nil {
+		return err
+	}
+	return rt.async.Complete(ctx, rec.ID, "completed", "")
+}
+
+func (rt *Runtime) allowModel(ctx context.Context, rec RunRecord) (bool, error) {
+	if rec.TreeBudget <= 0 {
+		return true, nil
+	}
+	type charger interface {
+		ChargeTree(context.Context, string) (int, error)
+	}
+	tree := rec.TreeID
+	if tree == "" {
+		tree = rec.ID
+	}
+	c, ok := rt.async.(charger)
+	if !ok {
+		return true, nil
+	}
+	n, err := c.ChargeTree(ctx, tree)
+	if err != nil {
+		return false, err
+	}
+	return n <= rec.TreeBudget, nil
+}
+
+func (rt *Runtime) renewLease(ctx context.Context, rec RunRecord) {
+	type renewer interface {
+		Renew(context.Context, string, int64) error
+	}
+	r, ok := rt.async.(renewer)
+	if !ok {
+		return
+	}
+	sec := rec.LeaseSeconds
+	if sec <= 0 {
+		sec = 30
+	}
+	_ = r.Renew(ctx, rec.ID, time.Now().Add(time.Duration(sec)*time.Second).Unix())
+}
+
+func (rt *Runtime) prepareFence(ctx context.Context, rec *RunRecord, model string) error {
+	spec, ok := rt.cfg.Models[model]
+	if !ok || !spec.TextProtocol {
+		return nil
+	}
+	rec.TextProtocol = true
+	if rec.Fence != "" {
+		return nil
+	}
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return err
+	}
+	rec.Fence = hex.EncodeToString(buf)
+	type saver interface {
+		SaveFence(context.Context, string, string) error
+	}
+	if s, ok := rt.async.(saver); ok {
+		return s.SaveFence(ctx, rec.ID, rec.Fence)
+	}
+	return nil
+}
+
+func (rt *Runtime) leaseLimits(req EnqueueRequest) (int, int, error) {
+	lease := 30
+	if rt.cfg != nil && strings.TrimSpace(rt.cfg.Runtime.Lease) != "" {
+		d, err := time.ParseDuration(rt.cfg.Runtime.Lease)
+		if err != nil {
+			return 0, 0, fmt.Errorf("lorn: runtime lease: %w", err)
+		}
+		lease = int(d.Seconds())
+		if lease <= 0 {
+			lease = 30
+		}
+	}
+	attempts := 3
+	if rt.cfg != nil && rt.cfg.Runtime.MaxAttempts > 0 {
+		attempts = rt.cfg.Runtime.MaxAttempts
+	}
+	if req.LeaseSeconds > 0 {
+		if req.LeaseSeconds > lease {
+			return 0, 0, fmt.Errorf("lorn: limit %d is above the ceiling %d", req.LeaseSeconds, lease)
+		}
+		lease = req.LeaseSeconds
+	}
+	if req.MaxAttempts > 0 {
+		if req.MaxAttempts > attempts {
+			return 0, 0, fmt.Errorf("lorn: limit %d is above the ceiling %d", req.MaxAttempts, attempts)
+		}
+		attempts = req.MaxAttempts
+	}
+	return lease, attempts, nil
+}
+
+func assignCallIDs(calls []ToolCall) []ToolCall {
+	out := append([]ToolCall(nil), calls...)
+	for i := range out {
+		if out[i].ID == "" {
+			out[i].ID = uuid.NewString()
+		}
+	}
+	return out
+}
+
+func (rt *Runtime) resumeSaved(ctx context.Context, rec RunRecord, env Mode, names []string, messages []Message, remembered []Message, saved []StepRecord, withContext bool, maxLoops int, hist Scope) error {
+	var roll Usage
+	for _, step := range saved {
+		if step.Role == "assistant" || step.Role == "tool" {
+			messages = append(messages, Message{Role: step.Role, Content: step.Content})
+			if withContext {
+				remembered = append(remembered, Message{Role: step.Role, Content: step.Content})
+			}
+		}
+		roll = addUsage(roll, step.Usage)
+	}
+	seq := saved[len(saved)-1].Seq + 1
+	missing, _ := pendingToolCalls(saved)
+	name := names[len(names)-1]
+	model := firstNonEmpty(rec.Model, env.Model, "echo")
+	if len(missing) > 0 {
+		for _, call := range missing {
+			if !toolRetrySafe(call.Name) {
+				return fmt.Errorf("lorn: tool %s is not retry-safe", call.Name)
+			}
+		}
+		toolCtx := context.WithValue(ctx, loopKey{}, loopState{rec: rec, messages: messages, remaining: maxLoops})
+		for _, res := range callTools(toolCtx, missing, env.Tools, rec.ToolPolicy) {
+			content := toolResultText(res)
+			messages = append(messages, Message{Role: "tool", Content: content})
+			if withContext {
+				remembered = append(remembered, Message{Role: "tool", Content: content})
+			}
+			if _, err := rt.recordStep(ctx, rec, StepRecord{
+				ID: uuid.NewString(), InvocationID: rec.ID, Seq: seq, Name: res.Name, Role: "tool", Content: content, Model: model, CallID: res.ID,
+			}, Completion{}, CompletionResult{}, false); err != nil {
+				return err
+			}
+			seq++
+		}
+	}
+	last := saved[len(saved)-1]
+	if last.Role == "assistant" && len(last.ToolCalls) == 0 && len(missing) == 0 {
+		return rt.finishRun(ctx, rec, hist, withContext, remembered, roll)
+	}
+	if rec.ToolPolicy == "" || rec.ToolPolicy == "none" {
+		return rt.finishRun(ctx, rec, hist, withContext, remembered, roll)
+	}
+	_, roll, _, err := rt.modelPass(ctx, rec, env, name, true, &messages, &remembered, withContext, seq, roll, maxLoops)
+	if err != nil {
+		return err
+	}
+	return rt.finishRun(ctx, rec, hist, withContext, remembered, roll)
+}
+
+func pendingToolCalls(steps []StepRecord) ([]ToolCall, bool) {
+	var last []ToolCall
+	byID := map[string]bool{}
+	byName := map[string]int{}
+	for _, step := range steps {
+		if step.Role == "assistant" && len(step.ToolCalls) > 0 {
+			last = step.ToolCalls
+		}
+		if step.Role == "tool" {
+			if step.CallID != "" {
+				byID[step.CallID] = true
+			}
+			byName[step.Name]++
+		}
+	}
+	var missing []ToolCall
+	used := map[string]int{}
+	for _, call := range last {
+		if call.ID != "" && byID[call.ID] {
+			continue
+		}
+		if call.ID == "" && used[call.Name] < byName[call.Name] {
+			used[call.Name]++
+			continue
+		}
+		missing = append(missing, call)
+	}
+	return missing, len(last) > 0 && len(missing) == 0
+}
+
+func toolRetrySafe(name string) bool {
+	tool, ok := lookupTool(name)
+	if !ok {
+		return false
+	}
+	type safe interface{ RetrySafe() bool }
+	s, ok := tool.(safe)
+	return ok && s.RetrySafe()
+}
+
+func (rt *Runtime) callerScope(id Identity) Scope {
+	if rt.Auth == nil {
+		return Scope{}
+	}
+	return Scope{
+		OrganizationID: id.OrganizationID,
+		TenantID:       id.TenantID,
+		UserID:         id.UserID,
+		Limited:        !id.Operator,
+		Operator:       id.Operator,
+	}
 }

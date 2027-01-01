@@ -27,23 +27,24 @@ func TestKafkaTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	defer rt.async.(interface{ Close() error }).Close()
 
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "via-kafka"})
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "via-kafka"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if turn.Status != "completed" || len(turn.Steps) != 1 || turn.Steps[0].Content != "via-kafka" {
 		t.Fatalf("turn %+v", turn)
 	}
-	trace, err := rt.Trace(ctx, id)
+	trace, err := rt.Trace(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}

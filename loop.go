@@ -25,7 +25,7 @@ func (DefaultLoop) Run(ctx context.Context, rt *Runtime, rec RunRecord) error {
 	return rt.executeSteps(ctx, rec)
 }
 
-// resolveToolPolicy picks one policy. The submit value wins, then the invocation, then the mode.
+// resolveToolPolicy picks one policy. The enqueue value wins, then the invocation, then the mode.
 // An empty value is none.
 func resolveToolPolicy(req, turn, env string) (string, error) {
 	raw := firstNonEmpty(req, turn, env)
@@ -55,6 +55,7 @@ func maxLoopsFor(cfg *Config, rec RunRecord) int {
 
 // ToolCall is one request from the model.
 type ToolCall struct {
+	ID        string         `json:"id,omitempty"`
 	Name      string         `json:"name"`
 	Arguments map[string]any `json:"arguments"`
 }
@@ -104,7 +105,7 @@ func callTools(ctx context.Context, calls []ToolCall, allow []string, mode strin
 }
 
 func runOneTool(ctx context.Context, c ToolCall, allow []string) ToolCall {
-	res := ToolCall{Name: c.Name}
+	res := ToolCall{ID: c.ID, Name: c.Name}
 	switch {
 	case len(allow) > 0 && !contains(allow, c.Name):
 		res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not allowed", c.Name)}
@@ -122,6 +123,31 @@ func runOneTool(ctx context.Context, c ToolCall, allow []string) ToolCall {
 		res.Arguments = map[string]any{"result": text}
 	}
 	return res
+}
+
+func callsFromResult(rec RunRecord, out CompletionResult) []ToolCall {
+	if len(out.ToolCalls) > 0 {
+		return out.ToolCalls
+	}
+	if rec.TextProtocol && rec.Fence != "" {
+		return parseFencedToolCalls(out.Text, rec.Fence)
+	}
+	return nil
+}
+
+func parseFencedToolCalls(text, fence string) []ToolCall {
+	start := "<<" + fence + ">>"
+	end := "<</" + fence + ">>"
+	i := strings.Index(text, start)
+	if i < 0 {
+		return nil
+	}
+	j := strings.Index(text[i+len(start):], end)
+	if j < 0 {
+		return nil
+	}
+	inner := text[i+len(start) : i+len(start)+j]
+	return parseToolCalls(inner)
 }
 
 func toolResultText(c ToolCall) string {

@@ -15,11 +15,12 @@ func TestWindowCompressionKeepsTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = rt.Close() })
 	for _, input := range []string{"one", "two", "three", "four"} {
-		if _, err := rt.Submit(ctx, SubmitRequest{Input: input}); err != nil {
+		if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: input, ConversationID: "c"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := rt.Drain(ctx); err != nil {
+		if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -38,10 +39,11 @@ func TestCompressionSkipsContextOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "solo", Context: boolPtr(false), Compression: "fail-if-called", CompressionLimit: 1}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "solo", Context: boolPtr(false), Compression: "fail-if-called", CompressionLimit: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -60,16 +62,17 @@ func TestUnknownCompactor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "one"}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "one", ConversationID: "c"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "two", Compression: "nope", CompressionLimit: 1}); err != nil {
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "two", ConversationID: "c", Compression: "nope", CompressionLimit: 1}); err != nil {
 		t.Fatal(err)
 	}
-	err = rt.Drain(ctx)
+	err = rt.ExecuteUntilEmpty(ctx)
 	if err == nil || !strings.Contains(err.Error(), `unknown compression "nope"`) {
 		t.Fatal(err)
 	}
@@ -82,18 +85,19 @@ func TestTenantScopesContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "secret", Identity: Identity{TenantID: "t1"}}); err != nil {
+	t.Cleanup(func() { _ = rt.Close() })
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "secret", ConversationID: "c", Identity: Identity{TenantID: "t1"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	next := &captureLLM{}
 	rt.llm = next
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "other", Identity: Identity{TenantID: "t2"}}); err != nil {
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "other", ConversationID: "c", Identity: Identity{TenantID: "t2"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for _, msg := range next.calls[0].Messages {
@@ -103,10 +107,10 @@ func TestTenantScopesContext(t *testing.T) {
 	}
 	back := &captureLLM{}
 	rt.llm = back
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "again", Identity: Identity{TenantID: "t1"}}); err != nil {
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "again", ConversationID: "c", Identity: Identity{TenantID: "t1"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
 	saw := false
@@ -137,21 +141,22 @@ func TestProviderUsageRollsUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if turn.Usage != (Usage{Input: 3, Output: 4, Total: 7}) || turn.Steps[0].Usage != turn.Usage {
 		t.Fatalf("usage %+v step %+v", turn.Usage, turn.Steps[0].Usage)
 	}
-	tr, err := rt.Trace(ctx, id)
+	tr, err := rt.Trace(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,14 +171,15 @@ func TestUsageNoneIgnoresProviderNumbers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,14 +196,15 @@ func TestUsageEstimateAndCustomCounter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,14 +214,14 @@ func TestUsageEstimateAndCustomCounter(t *testing.T) {
 
 	RegisterUsage("fixed", fixedCounter{})
 	t.Cleanup(func() { RegisterUsage("fixed", providerCounter{}) })
-	id, err = rt.Submit(ctx, SubmitRequest{Input: "hello", Usage: "fixed"})
+	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: "hello", Usage: "fixed"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err = rt.Get(ctx, id)
+	turn, err = rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,14 +245,15 @@ func TestMissingUsageCanBeEstimated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{Input: "hello"})
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{Input: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +268,8 @@ func TestOwnerRoundTripAndFind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := rt.Submit(ctx, SubmitRequest{
+	t.Cleanup(func() { _ = rt.Close() })
+	id, err := rt.Enqueue(ctx, EnqueueRequest{
 		Input:    "own",
 		EntityID: "card-1",
 		Owner:    map[string]string{"agent": "a1"},
@@ -269,13 +278,13 @@ func TestOwnerRoundTripAndFind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Submit(ctx, SubmitRequest{Input: "other", EntityID: "card-2"}); err != nil {
+	if _, err := rt.Enqueue(ctx, EnqueueRequest{Input: "other", EntityID: "card-2"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.Drain(ctx); err != nil {
+	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
 		t.Fatal(err)
 	}
-	turn, err := rt.Get(ctx, id)
+	turn, err := rt.Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,15 +294,15 @@ func TestOwnerRoundTripAndFind(t *testing.T) {
 	if turn.Steps[0].EntityID != "card-1" || turn.Steps[0].UserID != "u1" || turn.Steps[0].Owner["agent"] != "a1" {
 		t.Fatalf("step %+v", turn.Steps[0])
 	}
-	found, err := rt.Find(ctx, OwnerQuery{EntityID: "card-1"})
+	found, err := rt.Find(ctx, Scope{}, OwnerQuery{EntityID: "card-1"})
 	if err != nil || len(found) != 1 || found[0].ID != id {
 		t.Fatalf("find %+v err %v", found, err)
 	}
-	found, err = rt.Find(ctx, OwnerQuery{Owner: map[string]string{"agent": "a1"}})
+	found, err = rt.Find(ctx, Scope{}, OwnerQuery{Owner: map[string]string{"agent": "a1"}})
 	if err != nil || len(found) != 1 {
 		t.Fatalf("owner find %+v err %v", found, err)
 	}
-	found, err = rt.Find(ctx, OwnerQuery{EntityID: "missing"})
+	found, err = rt.Find(ctx, Scope{}, OwnerQuery{EntityID: "missing"})
 	if err != nil || len(found) != 0 {
 		t.Fatalf("empty find %+v err %v", found, err)
 	}

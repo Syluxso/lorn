@@ -19,7 +19,7 @@ type Runtime interface {
 	Run(ctx context.Context) error
 }
 
-// Exec claims and executes one queued run. lorn.Runtime.ExecuteOne matches it.
+// Exec claims and executes one queued run. lorn.Runtime.ExecuteNext matches it.
 type Exec func(ctx context.Context) error
 
 // Opener builds a processor from config. The built-in poller is registered as "poll".
@@ -85,7 +85,29 @@ func Start(ctx context.Context, cfg lorn.Config, llm lorn.LLM) (Runtime, error) 
 	if err != nil {
 		return nil, err
 	}
-	return open(cfg, core.ExecuteOne)
+	inner, err := open(cfg, core.ExecuteNext)
+	if err != nil {
+		_ = core.Close()
+		return nil, err
+	}
+	return owned{Runtime: inner, close: core.Close}, nil
+}
+
+type owned struct {
+	Runtime
+	close func() error
+}
+
+func (o owned) Run(ctx context.Context) error {
+	defer o.close()
+	return o.Runtime.Run(ctx)
+}
+
+func (o owned) Close() error {
+	if o.close == nil {
+		return nil
+	}
+	return o.close()
 }
 
 type idle struct{}
