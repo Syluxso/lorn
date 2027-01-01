@@ -1,8 +1,6 @@
 # Lorn
 
-Lorn is a headless Go agent runtime. It runs async agent loops. It does not ship a harness, a chat product, or a Byzantine install.
-
-The loop follows the execution shape in `byz-agent` and `byz-chat`. Lorn does not import those modules. Byzantine can import Lorn later.
+Lorn is a headless Go agent runtime. It runs async agent loops. It does not ship a harness or a chat product.
 
 ```go
 import "github.com/Syluxso/lorn"

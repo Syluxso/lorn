@@ -3,8 +3,7 @@ package lorn
 import "context"
 
 // Kafka is the async driver stub. Config can select it.
-// The topic contract follows byz-agent: one message per run id.
-// The producer and consumer are not wired yet.
+// One message carries one run id. The producer and consumer are not wired yet.
 type Kafka struct {
 	Brokers string
 }

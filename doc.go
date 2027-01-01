@@ -7,6 +7,5 @@
 // Async drivers move runs. Memory drivers store steps. Config names the turns
 // and the steps, and it chooses which model handles each step.
 //
-// The default drivers are SQLite. Byzantine can import this module.
-// Lorn does not import byz-agent, byz-chat, or byz-platform.
+// The default drivers are SQLite.
 package lorn
