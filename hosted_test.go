@@ -2,6 +2,7 @@ package lorn
 
 import (
 	"context"
+	"github.com/Syluxso/lorn/sqlite"
 	"io"
 	"net"
 	"net/http"
@@ -466,8 +467,8 @@ func TestLeaseResumeAndExpiry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	store := rt.async.(*SQLiteAsync)
-	if _, err := store.db.ExecContext(ctx, `UPDATE runs SET lease_until = 1 WHERE id = ?`, id); err != nil {
+	store := rt.async.(*sqlite.Async)
+	if _, err := store.DB().ExecContext(ctx, `UPDATE runs SET lease_until = 1 WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.ExecuteNext(ctx); err != nil {
@@ -491,7 +492,7 @@ func TestLeaseResumeAndExpiry(t *testing.T) {
 	if _, err := rt.async.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.db.ExecContext(ctx, `UPDATE runs SET attempt = 3, max_attempts = 3, lease_until = 1, status = 'running' WHERE id = ?`, id); err != nil {
+	if _, err := store.DB().ExecContext(ctx, `UPDATE runs SET attempt = 3, max_attempts = 3, lease_until = 1, status = 'running' WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.ExecuteNext(ctx); err != ErrEmpty {
@@ -527,8 +528,8 @@ func TestUnsafeToolFailsResume(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	store := rt.async.(*SQLiteAsync)
-	if _, err := store.db.ExecContext(ctx, `UPDATE runs SET lease_until = 1 WHERE id = ?`, id); err != nil {
+	store := rt.async.(*sqlite.Async)
+	if _, err := store.DB().ExecContext(ctx, `UPDATE runs SET lease_until = 1 WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
 	err = rt.ExecuteNext(ctx)

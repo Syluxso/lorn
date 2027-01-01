@@ -47,7 +47,7 @@ func (m *memAsync) Get(_ context.Context, scope Scope, id string) (RunRecord, er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, rec := range m.recs {
-		if rec.ID == id && scopeAllows(scope, rec.OrganizationID, rec.TenantID, rec.UserID) {
+		if rec.ID == id && scope.Allows(rec.OrganizationID, rec.TenantID, rec.UserID) {
 			return rec, nil
 		}
 	}

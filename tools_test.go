@@ -2,6 +2,7 @@ package lorn
 
 import (
 	"context"
+	"github.com/Syluxso/lorn/core"
 	"testing"
 )
 
@@ -10,7 +11,7 @@ func TestToolRegistry(t *testing.T) {
 	RegisterBasicTools()
 	defer UnregisterTool("echo_args")
 
-	tool, ok := lookupTool("echo_args")
+	tool, ok := core.LookupTool("echo_args")
 	if !ok {
 		t.Fatal("expected echo tool")
 	}

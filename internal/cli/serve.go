@@ -22,8 +22,8 @@ var serveCmd = &cobra.Command{
 			return err
 		}
 		mux := http.NewServeMux()
-		mux.Handle("/mcp", lorn.MCPHandler(rt))
-		mux.Handle("/", lorn.Handler(rt))
+		mux.Handle("/mcp", rt.MCPHandler())
+		mux.Handle("/", rt.HTTPHandler())
 		log.Printf("lorn listening on %s", addr)
 		return rt.HTTPServer(addr, mux).ListenAndServe()
 	},
@@ -38,7 +38,8 @@ var mcpCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		return lorn.ServeStdio(cmd.Context(), rt, os.Stdin, os.Stdout)
+		defer rt.Close()
+		return rt.ServeMCP(cmd.Context(), os.Stdin, os.Stdout)
 	},
 }
 

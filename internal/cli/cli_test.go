@@ -15,7 +15,7 @@ func TestVersion(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(buf.String()) != "0.2.0" {
+	if strings.TrimSpace(buf.String()) != "0.3.0" {
 		t.Fatalf("version %q", buf.String())
 	}
 }

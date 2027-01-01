@@ -3,6 +3,8 @@ package lorn
 import (
 	"bytes"
 	"context"
+	"github.com/Syluxso/lorn/core"
+	lornllm "github.com/Syluxso/lorn/llm"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,11 +86,11 @@ func TestLLMDriversAndEchoFallback(t *testing.T) {
 	cfg.Models["openai"] = ModelSpec{Driver: "openai", BaseURL: openaiSrv.URL, APIKeyEnv: "OPENAI_API_KEY", Model: "gpt-4o-mini"}
 	cfg.Models["grok"] = ModelSpec{Driver: "grok", BaseURL: grokSrv.URL, APIKeyEnv: "XAI_API_KEY", Model: "grok-4"}
 	cfg.Models["claude"] = ModelSpec{Driver: "claude", BaseURL: claudeSrv.URL, APIKeyEnv: "ANTHROPIC_API_KEY", Model: "claude-sonnet-4-5"}
-	r := Router{cfg: &cfg, client: http.DefaultClient}
+	r := lornllm.NewRouter(&cfg, http.DefaultClient)
 	messages := []Message{{Role: "system", Content: "be brief"}, {Role: "user", Content: "hello"}}
 
 	for _, name := range []string{"echo", "openai", "grok", "claude"} {
-		if _, ok := lookupLLM(name); !ok {
+		if _, ok := core.LookupLLM(name); !ok {
 			t.Fatalf("driver %s is not registered", name)
 		}
 	}
@@ -136,7 +138,7 @@ func TestModelTimeout(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Models["echo"] = ModelSpec{Driver: "echo", Timeout: "1ns"}
 	cfg.Models["openai"] = ModelSpec{Driver: "openai", BaseURL: slow.URL, Model: "gpt-4o-mini", Timeout: "40ms"}
-	r := Router{cfg: &cfg, client: http.DefaultClient}
+	r := lornllm.NewRouter(&cfg, http.DefaultClient)
 	messages := []Message{{Role: "user", Content: "hello"}}
 
 	out, err := r.Complete(ctx, Completion{Model: "echo", Messages: messages})
@@ -176,7 +178,7 @@ func TestDriverToolDefinitions(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Models["openai"] = ModelSpec{Driver: "openai", BaseURL: openaiSrv.URL, Model: "gpt-4o-mini"}
 	cfg.Models["claude"] = ModelSpec{Driver: "claude", BaseURL: claudeSrv.URL, Model: "claude-sonnet-4-5"}
-	r := Router{cfg: &cfg, client: http.DefaultClient}
+	r := lornllm.NewRouter(&cfg, http.DefaultClient)
 	messages := []Message{{Role: "user", Content: "hello"}}
 
 	out, err := r.Complete(ctx, Completion{Model: "openai", Messages: messages, Tools: defs})

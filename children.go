@@ -4,30 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/Syluxso/lorn/core"
+	"github.com/Syluxso/lorn/internal/limits"
+	"github.com/Syluxso/lorn/internal/usage"
 )
-
-func encodeMessages(msgs []Message) string {
-	if len(msgs) == 0 {
-		return ""
-	}
-	raw, err := json.Marshal(msgs)
-	if err != nil {
-		return ""
-	}
-	return string(raw)
-}
-
-func decodeMessages(raw string) []Message {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	var msgs []Message
-	if err := json.Unmarshal([]byte(raw), &msgs); err != nil {
-		return nil
-	}
-	return msgs
-}
 
 func (rt *Runtime) parentSnapshot(ctx context.Context, id string) ([]Message, error) {
 	rec, err := rt.async.Get(ctx, Scope{}, id)
@@ -109,10 +92,10 @@ func (s spawnTool) Call(ctx context.Context, args map[string]any) (string, error
 		Owner:            state.rec.Owner,
 	}
 	if v, ok := args["inheritContext"].(bool); ok {
-		req.InheritContext = boolPtr(v)
+		req.InheritContext = core.BoolPtr(v)
 	}
 	if v, ok := args["wait"].(bool); ok {
-		req.Wait = boolPtr(v)
+		req.Wait = core.BoolPtr(v)
 	}
 	id, err := s.rt.Enqueue(ctx, req)
 	if err != nil {
@@ -161,7 +144,7 @@ func (rt *Runtime) limitChild(ctx context.Context, parent RunRecord, req *Enqueu
 	if !mode.Children.Enabled {
 		return fmt.Errorf("lorn: mode cannot spawn")
 	}
-	if len(mode.Children.Modes) == 0 || !contains(mode.Children.Modes, req.Mode) {
+	if len(mode.Children.Modes) == 0 || !slices.Contains(mode.Children.Modes, req.Mode) {
 		return fmt.Errorf("lorn: child mode %q is not allowed", req.Mode)
 	}
 	childMode, err := rt.liveMode(req.Mode)
@@ -172,26 +155,26 @@ func (rt *Runtime) limitChild(ctx context.Context, parent RunRecord, req *Enqueu
 	if req.Invocation == "" {
 		spec = rt.cfg.Invocations["agent"]
 	}
-	model := firstNonEmpty(req.Model, spec.Model, childMode.Model, "echo")
-	if len(mode.Children.Models) == 0 || !contains(mode.Children.Models, model) {
+	model := limits.FirstNonEmpty(req.Model, spec.Model, childMode.Model, "echo")
+	if len(mode.Children.Models) == 0 || !slices.Contains(mode.Children.Models, model) {
 		return fmt.Errorf("lorn: child model %q is not allowed", model)
 	}
-	childPolicy, err := resolveToolPolicy(req.ToolPolicy, spec.ToolPolicy, childMode.ToolPolicy)
+	childPolicy, err := limits.ResolveToolPolicy(req.ToolPolicy, spec.ToolPolicy, childMode.ToolPolicy)
 	if err != nil {
 		return err
 	}
-	childRank, err := policyRank(childPolicy)
+	childRank, err := limits.PolicyRank(childPolicy)
 	if err != nil {
 		return err
 	}
-	parentRank, err := policyRank(parent.ToolPolicy)
+	parentRank, err := limits.PolicyRank(parent.ToolPolicy)
 	if err != nil {
 		return err
 	}
 	if childRank > parentRank {
 		return fmt.Errorf("lorn: child tool policy %q is above %q", childPolicy, parent.ToolPolicy)
 	}
-	if !toolsSubset(childMode.Tools, mode.Tools) {
+	if !limits.ToolsSubset(childMode.Tools, mode.Tools) {
 		return fmt.Errorf("lorn: child tools are not a subset of the parent")
 	}
 	if req.InheritContext != nil && *req.InheritContext {
@@ -199,7 +182,7 @@ func (rt *Runtime) limitChild(ctx context.Context, parent RunRecord, req *Enqueu
 			return fmt.Errorf("lorn: child cannot inherit context")
 		}
 	}
-	remaining := maxLoopsFor(rt.cfg, parent)
+	remaining := limits.MaxLoops(rt.cfg, parent)
 	if state, ok := ctx.Value(loopKey{}).(loopState); ok && state.remaining > 0 {
 		remaining = state.remaining
 	}
@@ -214,7 +197,7 @@ func (rt *Runtime) limitChild(ctx context.Context, parent RunRecord, req *Enqueu
 		return fmt.Errorf("lorn: child maxLoops %d is above the remaining %d", childLoops, remaining)
 	}
 	parentUsage := parent.UsageDriver
-	childUsage := resolveUsageDriver(rt.cfg, spec, *req)
+	childUsage := usage.Resolve(rt.cfg, spec, *req)
 	if strings.TrimSpace(req.Usage) != "" && parentUsage != "" && parentUsage != "none" && childUsage != parentUsage {
 		return fmt.Errorf("lorn: child usage %q is above the parent", childUsage)
 	}
@@ -222,10 +205,7 @@ func (rt *Runtime) limitChild(ctx context.Context, parent RunRecord, req *Enqueu
 	if parent.MaxChildDepth <= 0 || depth > parent.MaxChildDepth {
 		return fmt.Errorf("lorn: child depth %d is above the limit %d", depth, parent.MaxChildDepth)
 	}
-	type counter interface {
-		CountChildren(context.Context, string) (int, error)
-	}
-	if c, ok := rt.async.(counter); ok {
+	if c, ok := rt.async.(core.ChildCounter); ok {
 		n, err := c.CountChildren(ctx, parent.ID)
 		if err != nil {
 			return err

@@ -2,6 +2,7 @@ package lorn
 
 import (
 	"context"
+	"github.com/Syluxso/lorn/internal/modes"
 	"strings"
 	"testing"
 )
@@ -207,7 +208,7 @@ func TestSpawnWaitFalseStaysQueued(t *testing.T) {
 			var body struct {
 				Result string `json:"result"`
 			}
-			if !decodeExact(step.Content, &body) || body.Result == "" {
+			if !modes.DecodeExact(step.Content, &body) || body.Result == "" {
 				t.Fatalf("tool step %+v", step)
 			}
 			childID = body.Result

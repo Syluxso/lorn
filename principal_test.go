@@ -2,6 +2,9 @@ package lorn
 
 import (
 	"context"
+	"github.com/Syluxso/lorn/internal/codec"
+	"github.com/Syluxso/lorn/kafka"
+	"github.com/Syluxso/lorn/sqlite"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -424,7 +427,7 @@ func TestLostLeaseCannotFinish(t *testing.T) {
 	llm := &scriptLLM{texts: []string{"ok"}}
 	var err error
 	rt, err = Open(ctx, cfg, stealLLM{run: func() {
-		_, _ = rt.async.(*SQLiteAsync).db.Exec(`UPDATE runs SET attempt = 99`)
+		_, _ = rt.async.(*sqlite.Async).DB().Exec(`UPDATE runs SET attempt = 99`)
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -491,13 +494,13 @@ func TestKafkaRejectsMissingKeyAndBadRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k := rt.async.(*Kafka)
-	saved, err := k.store.Get(ctx, Scope{}, id)
+	k := rt.async.(*kafka.Queue)
+	saved, err := k.Store().Get(ctx, Scope{}, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	saved.Input = "changed"
-	if _, err := k.store.db.Exec(`UPDATE runs SET input = 'changed', party = ? WHERE id = ?`, encodeParty(saved), id); err != nil {
+	if _, err := k.Store().DB().Exec(`UPDATE runs SET input = 'changed', party = ? WHERE id = ?`, codec.EncodeParty(saved), id); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.ExecuteUntilEmpty(ctx); err != nil {
@@ -510,7 +513,7 @@ func TestKafkaRejectsMissingKeyAndBadRecords(t *testing.T) {
 	if rec.Status != "queued" {
 		t.Fatalf("altered status %s", rec.Status)
 	}
-	if _, err := k.store.db.Exec(`UPDATE runs SET input = 'good' WHERE id = ?`, id); err != nil {
+	if _, err := k.Store().DB().Exec(`UPDATE runs SET input = 'good' WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
 	// The signed message was set aside. A new enqueue must still run.

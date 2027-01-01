@@ -8,13 +8,150 @@
 
 # Lorn
 
-Lorn is a headless async Go agent runtime. Module `github.com/Syluxso/lorn`. Version `0.2.0`. One loop serves the library, the CLI, HTTP, and MCP. The licence is Apache-2.0. Copyright 2027 Nyberg Technology.
+Lorn is a headless, async agent runtime written in Go. Module `github.com/Syluxso/lorn`. Version `0.3.0`. The licence is Apache-2.0. Copyright 2027 Nyberg Technology.
+
+Lorn is a library first, with a ready-made program on top. Use it either way:
+
+- **Inside your own program.** Import `github.com/Syluxso/lorn` and only the drivers you use. Call the facade, mount its HTTP and MCP handlers on your own server, and plug in your own auth, tools and hooks.
+- **As the `lorn` program.** It imports every driver and serves the CLI, an HTTP API and an MCP server from one config file.
+
+Both run the same code. The `lorn` program is just the first host of the public API. It has no private access that your program lacks.
 
 ```sh
 go run ./cmd/lorn invocation --input "hello"
 ```
 
-That command enqueues one invocation and waits. Echo repeats the input. No API key is required. The process prints the id, `completed`, and one step.
+That command enqueues one invocation and waits. The default model, echo, repeats the input, so no API key is needed. The program prints the id, `completed`, and one step.
+
+## Using Lorn in your program
+
+```sh
+go get github.com/Syluxso/lorn
+```
+
+```go
+import (
+	"github.com/Syluxso/lorn"
+	_ "github.com/Syluxso/lorn/sqlite" // registers "sqlite" for async.driver and memory.driver
+)
+
+cfg := lorn.DefaultConfig()         // SQLite queue and store, the echo model
+rt, err := lorn.Open(ctx, cfg, nil) // nil LLM uses the config router
+if err != nil {
+	return err
+}
+defer rt.Close()
+
+id, _ := rt.Enqueue(ctx, lorn.EnqueueRequest{Input: "hello"})
+_ = rt.Await(ctx, lorn.Scope{}, id) // runs this invocation, or waits while a worker does
+inv, _ := rt.Get(ctx, lorn.Scope{}, id)
+fmt.Println(inv.Status, inv.Steps[0].Content) // completed hello
+```
+
+A driver is compiled in only when you import its package. A program that imports only `lorn` and `lorn/sqlite` builds without Kafka or Postgres code. CI checks this on every push. If config names a driver whose package you did not import, `Open` tells you what to import:
+
+```text
+lorn: async driver "sqlite" is not registered; import _ "github.com/Syluxso/lorn/sqlite"
+```
+
+### Mount the HTTP API and MCP on your own server
+
+```go
+rt.Auth = myAuth{} // your identity check; see Principal below
+
+go func() { _ = rt.Work(ctx) }() // runs runtime.driver, for example poll, until ctx ends
+
+mux := http.NewServeMux()
+mux.Handle("/agent/", http.StripPrefix("/agent", rt.HTTPHandler()))
+mux.Handle("/agent/mcp", http.StripPrefix("/agent", rt.MCPHandler()))
+srv := rt.HTTPServer(":8080", mux) // header, read, write and idle timeouts from config
+log.Fatal(srv.ListenAndServe())
+```
+
+`rt.HTTPHandler()` is a plain `http.Handler`, so it mounts on any router. With Gin, for example: `router.Any("/agent/*any", gin.WrapH(http.StripPrefix("/agent", rt.HTTPHandler())))`. `rt.ServeMCP(ctx, os.Stdin, os.Stdout)` speaks MCP over stdio. [examples/embed](examples/embed/main.go) is a complete host program.
+
+### What you can plug in
+
+| To change | Use |
+| --- | --- |
+| Who the caller is | `rt.Auth`, your `lorn.Auth` |
+| The tools the model may call | `lorn.RegisterTool` |
+| The token a tool sends to another service | `lorn.RegisterCredentials` |
+| The driver, model and API key for one run | `lorn.RegisterModelHook` |
+| A queue or store | `lorn.RegisterAsync`, `lorn.RegisterMemory` |
+| A model provider | `lorn.RegisterLLM` |
+| Context compression | `lorn.RegisterCompression` |
+| Token counting | `lorn.RegisterUsage` |
+| The long-running queue processor | `lorn.RegisterProcessor` |
+| The loop itself | `rt.Loop` |
+
+Every one of these has its interface in the `core` package. `lorn` re-exports all of them, so most programs import only `lorn`.
+
+### Writing a driver
+
+A driver package imports `github.com/Syluxso/lorn/core`, not the facade. It implements `core.Async` or `core.Memory` and registers itself from `init`:
+
+```go
+func init() {
+	core.RegisterMemory("mystore", func(ctx context.Context, cfg core.DriverConfig) (core.Memory, error) {
+		return Open(ctx, cfg.DSN)
+	})
+}
+```
+
+Every read takes a `core.Scope`, and the driver must return `core.ErrNotFound` for a record outside it. `scope.Allows(org, tenant, user)` makes that check. An async driver can also implement the optional capabilities below. The runtime checks for each one, and turns off the matching feature when a driver lacks it.
+
+| Interface | Needed for |
+| --- | --- |
+| `core.ClaimByID` | `Await` |
+| `core.Renewer`, `core.Guarder` | Leases, and fencing a worker that lost its lease |
+| `core.Finder` | `Runtime.Find` |
+| `core.UsageSaver` | The token roll-up on the run |
+| `core.TreeCharger` | `treeBudget` |
+| `core.ChildCounter` | `maxChildren` |
+| `core.FenceSaver` | Text tool-call protocol |
+
+A memory driver implements `core.ContextStore` to support conversations. The SQLite driver implements every capability. Read [sqlite/async.go](sqlite/async.go) as the reference.
+
+## Packages
+
+| Package | Public | What it holds |
+| --- | --- | --- |
+| `lorn` | yes | The facade: `Open`, `Enqueue`, `ExecuteNext`, `ExecuteUntilEmpty`, `Await`, `Get`, `Trace`, `Find`, `HTTPHandler`, `MCPHandler`, `ServeMCP`, `Work`, and every name from `core` |
+| `lorn/core` | yes | Records, interfaces, errors, registries and hooks. Standard library only |
+| `lorn/sqlite` | yes | SQLite queue and store. Registers `sqlite` |
+| `lorn/postgres` | yes | Postgres store. Registers `postgres` for memory |
+| `lorn/kafka` | yes | Kafka queue. Registers `kafka` for async |
+| `lorn/llm` | yes | The model router and the `echo`, `openai`, `grok` and `claude` drivers. Standard library only |
+| `lorn/tools` | yes | The optional starter tool, `echo_args` |
+| `cmd/lorn` | program | The ready-made CLI, HTTP and MCP program. Imports every driver |
+| `examples/embed` | program | A small host program that embeds Lorn |
+| `internal/...` | no | Codecs, config loading, modes, compression, usage, limits, the HTTP and MCP handlers, the worker and the CLI |
+
+Code under `internal/` can change in any release. Build against the public packages.
+
+## Changes in 0.3.0
+
+0.3.0 reorganises the module into the packages above. Behaviour is unchanged. Most programs need one new import line.
+
+- **Import the drivers you use.** The root package no longer opens SQLite, Postgres or Kafka by itself. Add `_ "github.com/Syluxso/lorn/sqlite"` to keep the default config working, and `lorn/postgres` or `lorn/kafka` if config names them. The `lorn` program imports all three.
+- **Driver types moved and were renamed.**
+  - `lorn.SQLiteAsync` and `lorn.OpenSQLiteAsync` are now `sqlite.Async` and `sqlite.OpenAsync`.
+  - `lorn.SQLiteMemory` and `lorn.OpenSQLiteMemory` are now `sqlite.Memory` and `sqlite.OpenMemory`.
+  - `lorn.PostgresMemory` and `lorn.OpenPostgresMemory` are now `postgres.Memory` and `postgres.OpenMemory`.
+  - `lorn.Kafka` and `lorn.OpenKafka` are now `kafka.Queue` and `kafka.Open`.
+  - `lorn.Router` is now `llm.Router`, built with `llm.NewRouter`.
+- **The `lorn/runtime` package is gone.** Its name clashed with Go's standard `runtime`.
+  - `runtime.Start(ctx, cfg, llm)` is now `lorn.StartWorker(ctx, cfg, llm)`.
+  - `runtime.Register` is now `lorn.RegisterProcessor`.
+  - `runtime.Runtime` is now `lorn.Processor`, and `runtime.Exec` is now `lorn.Exec`.
+  - A program that already holds a `*Runtime` calls `rt.Work(ctx)`.
+- **HTTP and MCP are methods.** `lorn.Handler(rt)`, `lorn.MCPHandler(rt)`, `lorn.ServeStdio(ctx, rt, in, out)` and `lorn.Serve(rt, addr)` still work for 0.3, but are deprecated. Use `rt.HTTPHandler()`, `rt.MCPHandler()`, `rt.ServeMCP(ctx, in, out)` and `rt.HTTPServer(addr, nil).ListenAndServe()`.
+- **The HTTP MCP endpoint now applies `http.maxBytes`** to its request body, like the HTTP API.
+- **The MCP `inputSchema` now lists `conversationId` and `await`,** which the handler already read.
+- **Everything else keeps its name:** `lorn.Config`, `lorn.Identity`, `lorn.EnqueueRequest`, `lorn.RegisterTool`, `lorn.TokenAuth`, `lorn.WindowCompression`, `lorn.EchoTool` and the rest. They are aliases of the `core` names, so values pass freely between `lorn` and `core`.
+
+## At a glance
 
 | Mode | Use it when |
 | --- | --- |
@@ -53,7 +190,7 @@ HTTP models time out. Empty `timeout` means `60s`. `echo` ignores `timeout`.
 
 The CLI loads config once per process. `lorn serve` keeps that config in memory. There is no reload endpoint. Code that holds `*Runtime` can change `Runtime.Config()` and the next invocation uses it.
 
-Call `RegisterAsync`, `RegisterMemory`, and `RegisterLLM` before `Open`. The name in config selects the driver.
+The built-in queue and store drivers register themselves when you import their package: `lorn/sqlite`, `lorn/postgres`, `lorn/kafka`. The model drivers are always registered. Call `RegisterAsync`, `RegisterMemory`, and `RegisterLLM` for your own drivers before `Open`. The name in config selects the driver.
 
 ## Config
 
@@ -61,16 +198,16 @@ Zero flags uses the defaults: SQLite, invocation `agent`, step `reply`, model `e
 
 ```yaml
 async:
-  driver: sqlite          # sqlite | kafka | a RegisterAsync name
+  driver: sqlite          # sqlite | kafka | a RegisterAsync name; import the driver package
   dsn: lorn-async.db
   brokers: host:9092      # kafka only
   topic: lorn.runs        # kafka default
   group: lorn             # kafka default
 memory:
-  driver: sqlite          # sqlite | postgres | a RegisterMemory name
+  driver: sqlite          # sqlite | postgres | a RegisterMemory name; import the driver package
   dsn: lorn.db            # postgres: postgres://user:pass@host/db?sslmode=disable
 runtime:
-  driver: none            # none | poll | a runtime.Register name
+  driver: none            # none | poll | a RegisterProcessor name
   interval: 250ms         # sleep after an empty database claim
 maxLoops: 8               # cap when a tool policy is on; toolPolicy none ignores this
 compression:
@@ -547,19 +684,19 @@ A reclaimed run resumes after the last saved step. It does not repeat a saved mo
 
 Kafka commits the offset after the run finishes. A redelivered completed or failed record is skipped.
 
-## Optional runtime
+## Queue processor
 
-The runtime keeps the queue moving. It ships in `github.com/Syluxso/lorn/runtime`. Package `lorn` does not import it. `Open` does not start it. Config default is `runtime.driver: none`.
+The processor keeps the queue moving. `Open` does not start it. The config default is `runtime.driver: none`.
 
 | `runtime.driver` | What runs |
 | --- | --- |
-| `none` | Nothing. `runtime.Start` returns a runtime whose `Run` returns immediately. |
-| `poll` | Built-in `Poller`. |
-| any `runtime.Register` name | That implementation. The built-in poller is not used. |
+| `none` | Nothing. `Work` returns at once, and `lorn runtime` prints `runtime off`. |
+| `poll` | The built-in poller. |
+| a `RegisterProcessor` name | That processor. The built-in poller is not used. |
 
-`poll` calls `ExecuteNext` in a loop until the process is interrupted.
+`poll` calls `ExecuteNext` in a loop until its context ends.
 
-- Async driver `kafka`: `ExecuteNext` claims by consuming the topic. The loop is the consumer. After an empty fetch it waits 20ms and claims again.
+- Async driver `kafka`: `ExecuteNext` claims by consuming the topic, so the loop is the consumer. After an empty fetch it waits 20ms and claims again.
 - Any other async driver, including SQLite: `ExecuteNext` claims one row. After an empty claim it sleeps for `runtime.interval` (default `250ms`).
 
 ```yaml
@@ -568,36 +705,45 @@ runtime:
   interval: 250ms
 ```
 
+In the `lorn` program:
+
 ```sh
 go run ./cmd/lorn runtime --config lorn.yaml
 ```
 
 With `driver: none` the command prints `runtime off` and exits 0. With `poll` it runs until Ctrl-C. A canceled run exits 0.
 
-Library:
+In your own program, run the processor on the runtime you already hold:
 
 ```go
-import "github.com/Syluxso/lorn/runtime"
-
 cfg.Runtime.Driver = "poll"
-proc, err := runtime.Start(ctx, cfg, nil) // nil LLM uses the config router
-err = proc.Run(ctx)                        // blocks; returns ctx.Err() on cancel
+rt, _ := lorn.Open(ctx, cfg, nil)
+go func() { _ = rt.Work(ctx) }() // returns ctx.Err() when ctx ends
 ```
 
-Replace the built-in. Register before `Start`. Config then names it. `Run` is the whole interface.
+`lorn.StartWorker(ctx, cfg, llm)` opens its own runtime and returns the processor. That runtime closes when `Run` returns.
+
+To replace the built-in, register a processor before you start it, and name it in config. `Run` is the whole interface.
 
 ```go
-type mine struct{}
+type mine struct{ exec lorn.Exec }
 
-func (mine) Run(ctx context.Context) error { return nil }
+func (m mine) Run(ctx context.Context) error {
+	for ctx.Err() == nil {
+		if err := m.exec(ctx); err != nil && !errors.Is(err, lorn.ErrEmpty) {
+			return err
+		}
+	}
+	return ctx.Err()
+}
 
-runtime.Register("mine", func(cfg lorn.Config, exec runtime.Exec) (runtime.Runtime, error) {
-    return mine{}, nil // exec is lorn.Runtime.ExecuteNext; call it or ignore it
+lorn.RegisterProcessor("mine", func(cfg lorn.Config, exec lorn.Exec) (lorn.Processor, error) {
+	return mine{exec: exec}, nil // exec is Runtime.ExecuteNext; call it or ignore it
 })
 cfg.Runtime.Driver = "mine"
 ```
 
-`exec` claims one run. A replacement can ignore it and use its own worker. An unknown runtime name returns `lorn: unknown runtime "..."`. A runtime with no exec returns `lorn: runtime has no exec`.
+`exec` claims and runs one invocation. A replacement can ignore it and use its own worker. An unknown processor name returns `lorn: unknown runtime "..."`. A processor with no exec returns `lorn: runtime has no exec`.
 
 ## CLI
 
@@ -642,7 +788,7 @@ go run ./cmd/lorn runtime --config lorn.yaml
 `lorn --version` prints:
 
 ```text
-0.2.0
+0.3.0
 ```
 
 `lorn invocation --input "hello"` prints one status line, then one line per step (`seq`, model, content):
@@ -667,11 +813,11 @@ run 15132647-0336-449c-8734-1a24232cf295
 1 echo-override hello
 ```
 
-`lorn serve` logs `lorn listening on :8080` and serves HTTP and `POST /mcp` on the same port. `lorn mcp` reads one JSON object at a time from stdin and writes one JSON object plus a newline to stdout. It sends no auth header.
+`lorn serve` logs `lorn listening on :8080` and serves HTTP and `POST /mcp` on the same port. It mounts `rt.MCPHandler()` at `/mcp` and `rt.HTTPHandler()` at `/`, the same handlers your program can mount. `lorn mcp` reads one JSON object at a time from stdin and writes one JSON object plus a newline to stdout. It sends no auth header.
 
 ## HTTP
 
-`Content-Type` is `application/json`. Auth is off in the CLI, so no header is required. A library caller can set `Runtime.Auth`. Then every route except `/healthz` needs `Authorization`. `TokenAuth` requires `Bearer <token>` or returns `401` `{"error":"lorn: unauthenticated"}`. `ErrForbidden` from the host is `403` `{"error":"lorn: forbidden"}`.
+These routes are what `rt.HTTPHandler()` serves. They are relative, so a host can mount them under a prefix with `http.StripPrefix`. `Content-Type` is `application/json`. Auth is off in the CLI, so no header is required. A library caller can set `Runtime.Auth`. Then every route except `/healthz` needs `Authorization`. `TokenAuth` requires `Bearer <token>` or returns `401` `{"error":"lorn: unauthenticated"}`. `ErrForbidden` from the host is `403` `{"error":"lorn: forbidden"}`.
 
 `GET /healthz`
 
@@ -743,7 +889,7 @@ Request `initialize`:
 Response:
 
 ```json
-{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"lorn","version":"0.2.0"}}}
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"lorn","version":"0.3.0"}}}
 ```
 
 Request `tools/list`:
@@ -755,12 +901,12 @@ Request `tools/list`:
 Response:
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Enqueue one Lorn invocation.","inputSchema":{"properties":{"compression":{"type":"string"},"compressionLimit":{"type":"number"},"context":{"type":"boolean"},"entityId":{"type":"string"},"inheritContext":{"type":"boolean"},"input":{"type":"string"},"invocation":{"type":"string"},"maxLoops":{"type":"number"},"mode":{"type":"string"},"model":{"type":"string"},"owner":{"type":"object"},"parentId":{"type":"string"},"parentType":{"type":"string"},"toolPolicy":{"type":"string"},"usage":{"type":"string"},"wait":{"type":"boolean"}},"required":["input"],"type":"object"},"name":"lorn_invocation"}]}}
+{"id":2,"jsonrpc":"2.0","result":{"tools":[{"description":"Enqueue one Lorn invocation.","inputSchema":{"properties":{"await":{"type":"boolean"},"compression":{"type":"string"},"compressionLimit":{"type":"number"},"context":{"type":"boolean"},"conversationId":{"type":"string"},"entityId":{"type":"string"},"inheritContext":{"type":"boolean"},"input":{"type":"string"},"invocation":{"type":"string"},"maxLoops":{"type":"number"},"mode":{"type":"string"},"model":{"type":"string"},"owner":{"type":"object"},"parentId":{"type":"string"},"parentType":{"type":"string"},"toolPolicy":{"type":"string"},"usage":{"type":"string"},"wait":{"type":"boolean"}},"required":["input"],"type":"object"},"name":"lorn_invocation"}]}}
 ```
 
 `input` is required. `invocation` defaults to `agent`. `model` overrides the invocation for this call. `maxLoops` `0` or omitted keeps the config value. `toolPolicy` is `none`, `auto`, `required`, `sequential`, or `parallel`. Empty keeps the invocation, then the mode. `mode` is `chat`, `judge`, `servitor`, or `blind`. `compression` is `none`, `window`, or a registered name. `usage` is `none`, `provider`, `estimate`, or a registered counter. `owner` is a string map. `parentId`, `parentType`, `inheritContext`, and `wait` are the child fields.
 
-The handler also reads `conversationId` and `await`. They are not in the `inputSchema` above. Empty `conversationId` starts a new conversation. `"await": false` returns the text `{"id":"<invocation id>"}` and does not wait. Omitted `await` waits for that id only.
+Empty `conversationId` starts a new conversation. `"await": false` returns the text `{"id":"<invocation id>"}` and does not wait. Omitted `await` waits for that id only.
 
 Request `tools/call`:
 
@@ -814,30 +960,41 @@ A notification with no `id` still gets a response. `id` is `null`:
 
 Ids in examples are real outputs. Each call mints new UUIDs.
 
-## Library
+## Library reference
 
 ```go
 cfg, _ := lorn.LoadConfig("lorn.yaml") // "" uses defaults
 rt, _ := lorn.Open(ctx, cfg, nil)       // nil LLM uses the config router
-id, _ := rt.Enqueue(ctx, lorn.EnqueueRequest{Invocation: "agent", Input: "hello", Model: "", ToolPolicy: "auto", MaxLoops: 4})
+defer rt.Close()
+id, _ := rt.Enqueue(ctx, lorn.EnqueueRequest{Invocation: "agent", Input: "hello", ToolPolicy: "auto", MaxLoops: 4})
 _ = rt.Await(ctx, lorn.Scope{}, id)
 invocation, _ := rt.Get(ctx, lorn.Scope{}, id) // public invocation and steps
 tr, _ := rt.Trace(ctx, lorn.Scope{}, id)       // internal run; tr.Usage is the token roll-up when usage is on
-defer rt.Close()
 ```
 
-Call `Close` when the process is done. `Close` closes the queue and the memory store. `defer rt.Close()` releases the SQLite files.
+| Call | What it does |
+| --- | --- |
+| `Open(ctx, cfg, llm)` | Opens the drivers config names. A nil LLM uses the config router. |
+| `Close()` | Closes the queue and the store. `defer rt.Close()` releases the SQLite files. |
+| `Enqueue(ctx, req)` | Queues one invocation and returns its id. It does not run the work. |
+| `Await(ctx, scope, id)` | Runs that id, or waits while another worker runs it. It never claims a different invocation. A request path uses it. |
+| `ExecuteNext(ctx)` | Claims and runs one queued invocation. Returns `ErrEmpty` when there is none. A worker uses it. |
+| `ExecuteUntilEmpty(ctx)` | Repeats `ExecuteNext` until the queue is empty. |
+| `Work(ctx)` | Runs the configured processor until ctx ends. See [Queue processor](#queue-processor). |
+| `Get(ctx, scope, id)` | The public invocation and its steps. |
+| `Trace(ctx, scope, id)` | The internal run. `Trace.Usage` is the token roll-up when usage is on. |
+| `Find(ctx, scope, query)` | Invocations that match an owner query. An async driver with no `Find` returns `lorn: async driver cannot list runs`. |
+| `HTTPHandler()`, `MCPHandler()` | Handlers to mount on your server. See [HTTP](#http) and [MCP](#mcp). |
+| `ServeMCP(ctx, in, out)` | MCP over stdio. |
+| `HTTPServer(addr, handler)` | An `http.Server` with the timeouts from config. A nil handler serves `HTTPHandler()`. |
+| `Config()` | The live config. Change a model on it and the next invocation uses the change. |
+| `Finish(ctx, id, status, errText)` | Ends a run. A replacement `Loop` calls it. |
 
-`Enqueue` returns the id and does not run the work. `Await` runs that id, or waits while another worker runs it. `Await` does not claim a different row. `ExecuteNext` claims one row for a worker. `ExecuteUntilEmpty` repeats that until the queue is empty. A request path uses `Await`. A worker uses `ExecuteNext`.
-
-`Get` returns the public invocation and its steps. `Trace` returns the internal run. `Trace.Usage` is the token roll-up when usage is on. `Find` lists invocations. Pass `lorn.Scope{}` when `Auth` is nil. Pass the caller scope when `Auth` is set. An async driver with no `Find` returns `lorn: async driver cannot list runs`.
-
-`lorn.RegisterCompression` and `lorn.RegisterUsage` add strategies. Call them before the invocation runs. Config `compression.driver` and `usage.driver` select the names. `none` is the default for both. `RegisterLLM`, `RegisterAsync`, and `RegisterMemory` add drivers. Call them before `Open`.
+Pass `lorn.Scope{}` when `Auth` is nil. Pass the caller's scope when `Auth` is set.
 
 `rt.Auth = lorn.TokenAuth{Token: "secret", Identity: lorn.Identity{UserID: "u1"}}` turns auth on for HTTP and HTTP MCP. See [Scope](#scope). Empty identity fields are omitted from JSON.
 
-Register a tool before the invocation runs. `Parameters` supplies the JSON Schema. `RetrySafe() bool` opts that tool into a repeat after a lost lease. The default is not retry-safe. See [Leases](#leases).
-
+Register tools, drivers, compression strategies, usage counters and hooks before the invocation runs. A tool's `Parameters` supplies its JSON Schema. `RetrySafe() bool` lets a resumed run call it again. The default is not retry-safe. See [Leases](#leases).
 
 ## Roadmap
 

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+
+	"github.com/Syluxso/lorn/core"
 )
 
 // Loop runs the model calls (and optional tool calls) for one turn.
@@ -23,41 +26,6 @@ type DefaultLoop struct{}
 // Run executes the turn.
 func (DefaultLoop) Run(ctx context.Context, rt *Runtime, rec RunRecord) error {
 	return rt.executeSteps(ctx, rec)
-}
-
-// resolveToolPolicy picks one policy. The enqueue value wins, then the invocation, then the mode.
-// An empty value is none.
-func resolveToolPolicy(req, turn, env string) (string, error) {
-	raw := firstNonEmpty(req, turn, env)
-	mode := strings.ToLower(strings.TrimSpace(raw))
-	switch mode {
-	case "", "none", "auto", "required", "sequential", "parallel":
-		if mode == "" {
-			return "none", nil
-		}
-		return mode, nil
-	default:
-		return "", fmt.Errorf("lorn: unknown tool policy %q", raw)
-	}
-}
-
-// maxLoopsFor returns the effective limit for this turn.
-// Per-turn override wins; otherwise config; otherwise 8.
-func maxLoopsFor(cfg *Config, rec RunRecord) int {
-	if rec.MaxLoops > 0 {
-		return rec.MaxLoops
-	}
-	if cfg != nil && cfg.MaxLoops > 0 {
-		return cfg.MaxLoops
-	}
-	return 8
-}
-
-// ToolCall is one request from the model.
-type ToolCall struct {
-	ID        string         `json:"id,omitempty"`
-	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments"`
 }
 
 // parseToolCalls extracts tool calls from model text when present.
@@ -107,10 +75,10 @@ func callTools(ctx context.Context, calls []ToolCall, allow []string, mode strin
 func runOneTool(ctx context.Context, c ToolCall, allow []string) ToolCall {
 	res := ToolCall{ID: c.ID, Name: c.Name}
 	switch {
-	case len(allow) > 0 && !contains(allow, c.Name):
+	case len(allow) > 0 && !slices.Contains(allow, c.Name):
 		res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not allowed", c.Name)}
 	default:
-		t, ok := lookupTool(c.Name)
+		t, ok := core.LookupTool(c.Name)
 		if !ok {
 			res.Arguments = map[string]any{"error": fmt.Sprintf("tool %s is not registered", c.Name)}
 			break
@@ -156,4 +124,49 @@ func toolResultText(c ToolCall) string {
 		return err.Error()
 	}
 	return string(raw)
+}
+
+// visibleTools lists registered tools the mode allows.
+// An empty allow list means every registered tool. lorn.spawn shows only when the mode allows children.
+// With levels on, a tool whose Level the principal does not reach is hidden.
+func visibleTools(allow []string, childrenOn bool, id Identity, levels bool) []ToolDef {
+	var out []ToolDef
+	for _, t := range core.Tools() {
+		name := t.Name()
+		if name == "lorn.spawn" && !childrenOn {
+			continue
+		}
+		if len(allow) > 0 && !slices.Contains(allow, name) {
+			continue
+		}
+		if levels && !id.Reaches(toolLevel(t)) {
+			continue
+		}
+		out = append(out, ToolDef{Name: name, Description: t.Description(), Parameters: toolParameters(t)})
+	}
+	return out
+}
+
+func toolLevel(t Tool) string {
+	if lv, ok := t.(interface{ Level() string }); ok {
+		return lv.Level()
+	}
+	return ""
+}
+
+func toolParameters(t Tool) map[string]any {
+	if p, ok := t.(interface{ Parameters() map[string]any }); ok {
+		if params := p.Parameters(); params != nil {
+			return params
+		}
+	}
+	return map[string]any{"type": "object", "properties": map[string]any{}}
+}
+
+type loopKey struct{}
+
+type loopState struct {
+	rec       RunRecord
+	messages  []Message
+	remaining int
 }

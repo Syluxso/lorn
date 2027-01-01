@@ -2,6 +2,7 @@ package lorn
 
 import (
 	"context"
+	"github.com/Syluxso/lorn/core"
 	"strings"
 	"testing"
 )
@@ -183,7 +184,7 @@ func TestUsageNoneIgnoresProviderNumbers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !turn.Usage.empty() || !turn.Steps[0].Usage.empty() {
+	if !turn.Usage.Empty() || !turn.Steps[0].Usage.Empty() {
 		t.Fatalf("usage %+v", turn.Usage)
 	}
 }
@@ -213,7 +214,7 @@ func TestUsageEstimateAndCustomCounter(t *testing.T) {
 	}
 
 	RegisterUsage("fixed", fixedCounter{})
-	t.Cleanup(func() { RegisterUsage("fixed", providerCounter{}) })
+	t.Cleanup(func() { p, _ := core.LookupUsage("provider"); RegisterUsage("fixed", p) })
 	id, err = rt.Enqueue(ctx, EnqueueRequest{Input: "hello", Usage: "fixed"})
 	if err != nil {
 		t.Fatal(err)

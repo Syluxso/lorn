@@ -7,11 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/Syluxso/lorn/core"
+	"github.com/Syluxso/lorn/internal/codec"
+	"github.com/Syluxso/lorn/internal/compression"
+	"github.com/Syluxso/lorn/internal/limits"
+	"github.com/Syluxso/lorn/internal/modes"
+	"github.com/Syluxso/lorn/internal/usage"
+	lornllm "github.com/Syluxso/lorn/llm"
 )
 
 // Runtime is the agent loop. API, MCP, and CLI all call this type.
@@ -34,14 +41,17 @@ func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 	}
 	mem, err := openMemory(ctx, cfg.Memory)
 	if err != nil {
+		if c, ok := async.(io.Closer); ok {
+			_ = c.Close()
+		}
 		return nil, err
 	}
 	rt := &Runtime{cfg: &cfg, async: async, mem: mem, Loop: DefaultLoop{}, workerID: uuid.NewString()}
 	if llm == nil {
-		llm = Router{cfg: rt.cfg, client: http.DefaultClient}
+		llm = lornllm.NewRouter(rt.cfg, nil)
 	}
 	rt.llm = llm
-	rt.cfg.Modes = mergeModes(BuiltinModes(), rt.cfg.Modes)
+	rt.cfg.Modes = modes.Merge(modes.Builtin(), rt.cfg.Modes)
 	RegisterTool(spawnTool{rt: rt})
 	return rt, nil
 }
@@ -64,70 +74,27 @@ func (rt *Runtime) Close() error {
 func (rt *Runtime) Config() *Config { return rt.cfg }
 
 func openAsync(ctx context.Context, cfg DriverConfig) (Async, error) {
-	switch strings.ToLower(strings.TrimSpace(cfg.Driver)) {
-	case "", "sqlite":
-		dsn := cfg.DSN
-		if dsn == "" {
-			dsn = "lorn-async.db"
-		}
-		return OpenSQLiteAsync(ctx, dsn)
-	case "kafka":
-		return OpenKafka(ctx, cfg)
-	default:
-		if open, ok := lookupAsync(cfg.Driver); ok {
-			return open(ctx, cfg)
-		}
-		return nil, fmt.Errorf("lorn: unknown async driver %q", cfg.Driver)
+	name := strings.TrimSpace(cfg.Driver)
+	if name == "" {
+		name = "sqlite"
 	}
+	open, ok := core.LookupAsync(name)
+	if !ok {
+		return nil, unknownDriver("async", name)
+	}
+	return open(ctx, cfg)
 }
 
 func openMemory(ctx context.Context, cfg DriverConfig) (Memory, error) {
-	switch strings.ToLower(strings.TrimSpace(cfg.Driver)) {
-	case "", "sqlite":
-		dsn := cfg.DSN
-		if dsn == "" {
-			dsn = "lorn.db"
-		}
-		return OpenSQLiteMemory(ctx, dsn)
-	case "postgres":
-		if strings.TrimSpace(cfg.DSN) == "" {
-			return nil, fmt.Errorf("lorn: postgres memory driver needs a dsn")
-		}
-		return OpenPostgresMemory(ctx, cfg.DSN)
-	default:
-		if open, ok := lookupMemory(cfg.Driver); ok {
-			return open(ctx, cfg)
-		}
-		return nil, fmt.Errorf("lorn: unknown memory driver %q", cfg.Driver)
+	name := strings.TrimSpace(cfg.Driver)
+	if name == "" {
+		name = "sqlite"
 	}
-}
-
-// EnqueueRequest starts one invocation.
-type EnqueueRequest struct {
-	Invocation       string
-	Input            string
-	Model            string
-	Mode             string
-	Context          *bool
-	MaxLoops         int
-	ToolPolicy       string
-	EntityID         string
-	Owner            map[string]string
-	Compression      string
-	CompressionLimit int
-	Usage            string
-	Identity         Identity
-	ParentID         string
-	ParentType       string
-	InheritContext   *bool
-	Wait             *bool
-	ParentMessages   []Message
-	ConversationID   string
-	MaxChildDepth    int
-	MaxChildren      int
-	TreeBudget       int
-	LeaseSeconds     int
-	MaxAttempts      int
+	open, ok := core.LookupMemory(name)
+	if !ok {
+		return nil, unknownDriver("memory", name)
+	}
+	return open(ctx, cfg)
 }
 
 // Enqueue queues an invocation. It does not execute it.
@@ -150,7 +117,7 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 			return "", err
 		}
 		parent = &prec
-		req.Identity = identityFromRun(prec)
+		req.Identity = prec.Identity()
 		if err := rt.limitChild(ctx, prec, &req); err != nil {
 			return "", err
 		}
@@ -167,7 +134,7 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 	if err != nil {
 		return "", err
 	}
-	toolPolicy, err := resolveToolPolicy(req.ToolPolicy, spec.ToolPolicy, env.ToolPolicy)
+	toolPolicy, err := limits.ResolveToolPolicy(req.ToolPolicy, spec.ToolPolicy, env.ToolPolicy)
 	if err != nil {
 		return "", err
 	}
@@ -175,7 +142,7 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 	if maxLoops == 0 {
 		maxLoops = spec.MaxLoops
 	}
-	compression, compressionLimit := resolveCompression(rt.cfg, spec, req)
+	compressionDriver, compressionLimit := compression.Resolve(rt.cfg, spec, req)
 	var inherited []Message
 	if req.InheritContext != nil && *req.InheritContext {
 		inherited = append([]Message(nil), req.ParentMessages...)
@@ -195,15 +162,15 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 		childCeil = parent.MaxChildren
 		budgetCeil = parent.TreeBudget
 	}
-	maxChildDepth, err := chainLimit(depthCeil, []int{spec.MaxChildDepth, env.Children.MaxDepth, req.MaxChildDepth}, false)
+	maxChildDepth, err := limits.Chain(depthCeil, []int{spec.MaxChildDepth, env.Children.MaxDepth, req.MaxChildDepth}, false)
 	if err != nil {
 		return "", err
 	}
-	maxChildren, err := chainLimit(childCeil, []int{spec.MaxChildren, env.Children.MaxChildren, req.MaxChildren}, false)
+	maxChildren, err := limits.Chain(childCeil, []int{spec.MaxChildren, env.Children.MaxChildren, req.MaxChildren}, false)
 	if err != nil {
 		return "", err
 	}
-	treeBudget, err := chainLimit(budgetCeil, []int{spec.TreeBudget, req.TreeBudget}, true)
+	treeBudget, err := limits.Chain(budgetCeil, []int{spec.TreeBudget, req.TreeBudget}, true)
 	if err != nil {
 		return "", err
 	}
@@ -231,14 +198,14 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 		Input:            req.Input,
 		Model:            req.Model,
 		Mode:             envelope,
-		Context:          boolPtr(withContext),
+		Context:          core.BoolPtr(withContext),
 		MaxLoops:         maxLoops,
 		ToolPolicy:       toolPolicy,
 		EntityID:         req.EntityID,
 		Owner:            req.Owner,
-		Compression:      compression,
+		Compression:      compressionDriver,
 		CompressionLimit: compressionLimit,
-		UsageDriver:      resolveUsageDriver(rt.cfg, spec, req),
+		UsageDriver:      usage.Resolve(rt.cfg, spec, req),
 		OrganizationID:   req.Identity.OrganizationID,
 		TenantID:         req.Identity.TenantID,
 		UserID:           req.Identity.UserID,
@@ -254,7 +221,7 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 		MaxChildren:      maxChildren,
 		TreeBudget:       treeBudget,
 	}
-	applyIdentity(&rec, req.Identity)
+	rec.SetIdentity(req.Identity)
 	if err := rt.async.Enqueue(ctx, rec); err != nil {
 		return "", err
 	}
@@ -265,12 +232,12 @@ func (rt *Runtime) Enqueue(ctx context.Context, req EnqueueRequest) (string, err
 // It returns ErrEmpty when the queue has nothing to claim.
 // It does not loop and it does not start a background process.
 func (rt *Runtime) ExecuteNext(ctx context.Context) error {
-	ctx = context.WithValue(ctx, workerKey{}, rt.workerID)
+	ctx = core.WithWorker(ctx, rt.workerID)
 	rec, err := rt.async.Claim(ctx)
 	if err != nil {
 		return err
 	}
-	ctx = withAttempt(ctx, rec.Attempt)
+	ctx = core.WithAttempt(ctx, rec.Attempt)
 	if err := rt.execute(ctx, rec); err != nil {
 		if errors.Is(err, ErrLeaseLost) {
 			return err
@@ -288,7 +255,7 @@ func (rt *Runtime) ExecuteNext(ctx context.Context) error {
 // The wait ends when ctx ends or when runtime.await passes. The default limit is 50s.
 // The poll interval starts at 200ms and grows to 1s.
 func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
-	ctx = context.WithValue(ctx, workerKey{}, rt.workerID)
+	ctx = core.WithWorker(ctx, rt.workerID)
 	deadline := time.Now().Add(rt.awaitLimit())
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -314,10 +281,7 @@ func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
 			}
 			return fmt.Errorf("%s", rec.Error)
 		case "queued":
-			type byID interface {
-				ClaimID(context.Context, string) (RunRecord, error)
-			}
-			claimer, ok := rt.async.(byID)
+			claimer, ok := rt.async.(core.ClaimByID)
 			if !ok {
 				return fmt.Errorf("lorn: async driver cannot run one invocation")
 			}
@@ -329,7 +293,7 @@ func (rt *Runtime) Await(ctx context.Context, scope Scope, id string) error {
 				wait = growAwait(wait)
 				continue
 			}
-			ctx = withAttempt(ctx, claimed.Attempt)
+			ctx = core.WithAttempt(ctx, claimed.Attempt)
 			if err := rt.execute(ctx, claimed); err != nil {
 				if errors.Is(err, ErrLeaseLost) {
 					return err
@@ -418,11 +382,12 @@ func (rt *Runtime) Get(ctx context.Context, scope Scope, id string) (Invocation,
 			ParentID: rec.ParentID, ParentType: rec.ParentType, ToolCalls: s.ToolCalls, CallID: s.CallID,
 			CallerClient: s.CallerClient, CallerKind: s.CallerKind,
 		})
-		used = addUsage(used, s.Usage)
+		used = used.Add(s.Usage)
 	}
-	if used.empty() {
+	if used.Empty() {
 		used = rec.Usage
 	}
+	who := rec.Identity()
 	return Invocation{
 		ID:             rec.ID,
 		Name:           rec.Invocation,
@@ -439,10 +404,10 @@ func (rt *Runtime) Get(ctx context.Context, scope Scope, id string) (Invocation,
 		Usage:          used,
 		ParentID:       rec.ParentID,
 		ParentType:     rec.ParentType,
-		Principal:      identityFromRun(rec).Principal,
-		Caller:         identityFromRun(rec).Caller,
-		Roles:          identityFromRun(rec).Roles,
-		Claims:         identityFromRun(rec).Claims,
+		Principal:      who.Principal,
+		Caller:         who.Caller,
+		Roles:          who.Roles,
+		Claims:         who.Claims,
 		Steps:          steps,
 	}, nil
 }
@@ -463,22 +428,9 @@ func (rt *Runtime) Trace(ctx context.Context, scope Scope, id string) (Trace, er
 	return Trace{RunID: rec.ID, InvocationID: rec.ID, Status: rec.Status, Error: rec.Error, Usage: rec.Usage}, nil
 }
 
-// OwnerQuery selects runs by optional owner fields. Empty fields do not filter.
-type OwnerQuery struct {
-	TenantID     string
-	UserID       string
-	EntityID     string
-	Owner        map[string]string
-	CallerClient string
-	CallerKind   string
-}
-
 // Find returns invocations whose stored owner matches the query.
 func (rt *Runtime) Find(ctx context.Context, scope Scope, q OwnerQuery) ([]Invocation, error) {
-	type finder interface {
-		Find(context.Context, Scope, OwnerQuery) ([]RunRecord, error)
-	}
-	list, ok := rt.async.(finder)
+	list, ok := rt.async.(core.Finder)
 	if !ok {
 		return nil, fmt.Errorf("lorn: async driver cannot list runs")
 	}
@@ -502,8 +454,8 @@ func (rt *Runtime) execute(ctx context.Context, rec RunRecord) error {
 	if loop == nil {
 		loop = DefaultLoop{}
 	}
-	ctx = withIdentity(ctx, identityFromRun(rec))
-	ctx = withAttempt(ctx, rec.Attempt)
+	ctx = core.WithIdentity(ctx, rec.Identity())
+	ctx = core.WithAttempt(ctx, rec.Attempt)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -557,7 +509,7 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 			if err != nil {
 				return err
 			}
-			prior, err = rt.compact(ctx, rec, prior)
+			prior, err = compression.Apply(ctx, rec, prior)
 			if err != nil {
 				return err
 			}
@@ -565,8 +517,8 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 		}
 	}
 	if env.Output == "tool_calls" {
-		if err := validateServitorEnvelope(rec.Input); err != nil {
-			return rt.finishShaped(ctx, rec, names[0], "echo", rejectJSON(err.Error()), nil)
+		if err := modes.ValidateServitorEnvelope(rec.Input); err != nil {
+			return rt.finishShaped(ctx, rec, names[0], "echo", modes.Reject(err.Error()), nil)
 		}
 	}
 	messages = append(messages, Message{Role: "user", Content: rec.Input})
@@ -574,7 +526,7 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 	if withContext {
 		remembered = append(remembered, Message{Role: "user", Content: rec.Input})
 	}
-	maxLoops := maxLoopsFor(rt.cfg, rec)
+	maxLoops := limits.MaxLoops(rt.cfg, rec)
 	if rec.Attempt > 1 {
 		saved, err := rt.mem.Steps(ctx, Scope{}, rec.ID)
 		if err != nil {
@@ -602,13 +554,13 @@ func (rt *Runtime) executeSteps(ctx context.Context, rec RunRecord) error {
 func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name string, last bool, messages *[]Message, remembered *[]Message, withContext bool, seq int, roll Usage, maxLoops int) (int, Usage, bool, error) {
 	spec := rt.cfg.Invocations[rec.Invocation]
 	step := rt.cfg.Steps[name]
-	model := firstNonEmpty(rec.Model, step.Model, spec.Model, env.Model, "echo")
+	model := limits.FirstNonEmpty(rec.Model, step.Model, spec.Model, env.Model, "echo")
 	if err := rt.prepareFence(ctx, &rec, model); err != nil {
 		return seq, roll, false, err
 	}
 	var defs []ToolDef
 	if last && rec.ToolPolicy != "" && rec.ToolPolicy != "none" {
-		defs = visibleTools(env.Tools, env.Children.Enabled, identityFromRun(rec), rt.cfg != nil && rt.cfg.Security.ToolLevels)
+		defs = visibleTools(env.Tools, env.Children.Enabled, rec.Identity(), rt.cfg != nil && rt.cfg.Security.ToolLevels)
 		if len(defs) == 0 && rec.ToolPolicy == "required" {
 			return seq, roll, false, fmt.Errorf("lorn: tool policy required needs a tool")
 		}
@@ -638,13 +590,13 @@ func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name 
 			return seq, roll, false, err
 		}
 		loops++
-		text, err := shapeOutput(env, out.Text)
+		text, err := modes.Shape(env, out.Text)
 		if err != nil {
 			return seq, roll, false, err
 		}
 		calls := assignCallIDs(callsFromResult(rec, out))
 		if text == "" && len(calls) > 0 {
-			text = canonicalToolCalls(calls)
+			text = codec.CanonicalToolCalls(calls)
 		}
 		*messages = append(*messages, Message{Role: "assistant", Content: text})
 		if withContext {
@@ -656,7 +608,7 @@ func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name 
 		if err != nil {
 			return seq, roll, false, err
 		}
-		roll = addUsage(roll, used)
+		roll = roll.Add(used)
 		seq++
 		if len(defs) == 0 || len(calls) == 0 {
 			if rec.ToolPolicy == "required" && last && loops == 1 && len(calls) == 0 {
@@ -687,7 +639,7 @@ func (rt *Runtime) modelPass(ctx context.Context, rec RunRecord, env Mode, name 
 
 func (rt *Runtime) recordStep(ctx context.Context, rec RunRecord, step StepRecord, call Completion, out CompletionResult, count bool) (Usage, error) {
 	if count {
-		u, err := rt.countUsage(ctx, call, out, rec.UsageDriver)
+		u, err := usage.Count(ctx, rt.cfg, call, out, rec.UsageDriver)
 		if err != nil {
 			return Usage{}, err
 		}
@@ -709,18 +661,15 @@ func (rt *Runtime) recordStep(ctx context.Context, rec RunRecord, step StepRecor
 	return step.Usage, nil
 }
 
-func saveRunUsage(ctx context.Context, async Async, id string, usage Usage) error {
-	if usage.empty() {
+func saveRunUsage(ctx context.Context, async Async, id string, used Usage) error {
+	if used.Empty() {
 		return nil
 	}
-	type saver interface {
-		SaveUsage(context.Context, string, Usage) error
-	}
-	store, ok := async.(saver)
+	store, ok := async.(core.UsageSaver)
 	if !ok {
 		return nil
 	}
-	return store.SaveUsage(ctx, id, usage)
+	return store.SaveUsage(ctx, id, used)
 }
 
 func (rt *Runtime) finishShaped(ctx context.Context, rec RunRecord, name, model, text string, _ []Message) error {
@@ -730,15 +679,6 @@ func (rt *Runtime) finishShaped(ctx context.Context, rec RunRecord, name, model,
 		return err
 	}
 	return rt.async.Complete(ctx, rec.ID, "completed", "")
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func (rt *Runtime) finishRun(ctx context.Context, rec RunRecord, hist Scope, withContext bool, remembered []Message, roll Usage) error {
@@ -762,14 +702,11 @@ func (rt *Runtime) allowModel(ctx context.Context, rec RunRecord) (bool, error) 
 	if rec.TreeBudget <= 0 {
 		return true, nil
 	}
-	type charger interface {
-		ChargeTree(context.Context, string) (int, error)
-	}
 	tree := rec.TreeID
 	if tree == "" {
 		tree = rec.ID
 	}
-	c, ok := rt.async.(charger)
+	c, ok := rt.async.(core.TreeCharger)
 	if !ok {
 		return true, nil
 	}
@@ -781,10 +718,7 @@ func (rt *Runtime) allowModel(ctx context.Context, rec RunRecord) (bool, error) 
 }
 
 func (rt *Runtime) renewLease(ctx context.Context, rec RunRecord) error {
-	type renewer interface {
-		Renew(context.Context, string, int64) error
-	}
-	r, ok := rt.async.(renewer)
+	r, ok := rt.async.(core.Renewer)
 	if !ok {
 		return nil
 	}
@@ -819,10 +753,7 @@ func (rt *Runtime) keepLease(ctx context.Context, rec RunRecord) error {
 }
 
 func (rt *Runtime) guard(ctx context.Context, id string) error {
-	type guarder interface {
-		Guard(context.Context, string) error
-	}
-	g, ok := rt.async.(guarder)
+	g, ok := rt.async.(core.Guarder)
 	if !ok {
 		return nil
 	}
@@ -843,10 +774,7 @@ func (rt *Runtime) prepareFence(ctx context.Context, rec *RunRecord, model strin
 		return err
 	}
 	rec.Fence = hex.EncodeToString(buf)
-	type saver interface {
-		SaveFence(context.Context, string, string) error
-	}
-	if s, ok := rt.async.(saver); ok {
+	if s, ok := rt.async.(core.FenceSaver); ok {
 		return s.SaveFence(ctx, rec.ID, rec.Fence)
 	}
 	return nil
@@ -902,12 +830,12 @@ func (rt *Runtime) resumeSaved(ctx context.Context, rec RunRecord, env Mode, nam
 				remembered = append(remembered, Message{Role: step.Role, Content: step.Content})
 			}
 		}
-		roll = addUsage(roll, step.Usage)
+		roll = roll.Add(step.Usage)
 	}
 	seq := saved[len(saved)-1].Seq + 1
 	missing, _ := pendingToolCalls(saved)
 	name := names[len(names)-1]
-	model := firstNonEmpty(rec.Model, env.Model, "echo")
+	model := limits.FirstNonEmpty(rec.Model, env.Model, "echo")
 	if len(missing) > 0 {
 		for _, call := range missing {
 			if !toolRetrySafe(call.Name) {
@@ -974,7 +902,7 @@ func pendingToolCalls(steps []StepRecord) ([]ToolCall, bool) {
 }
 
 func toolRetrySafe(name string) bool {
-	tool, ok := lookupTool(name)
+	tool, ok := core.LookupTool(name)
 	if !ok {
 		return false
 	}
@@ -987,7 +915,7 @@ func (rt *Runtime) callerScope(id Identity) Scope {
 	if rt.Auth == nil {
 		return Scope{}
 	}
-	id = id.normalized()
+	id = id.Normalized()
 	return Scope{
 		OrganizationID: id.OrganizationID,
 		TenantID:       id.TenantID,

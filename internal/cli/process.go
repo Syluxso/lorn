@@ -2,37 +2,39 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Syluxso/lorn"
-	"github.com/Syluxso/lorn/runtime"
 )
 
 var processCmd = &cobra.Command{
 	Use:   "runtime",
-	Short: "Run the optional runtime until interrupted",
+	Short: "Run the configured queue processor until interrupted",
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		configPath, _ := cmd.Flags().GetString("config")
 		cfg, err := lorn.LoadConfig(configPath)
 		if err != nil {
 			return err
 		}
-		if runtime.Off(cfg) {
+		switch strings.ToLower(strings.TrimSpace(cfg.Runtime.Driver)) {
+		case "", "none":
 			fmt.Fprintln(os.Stderr, "runtime off")
 			return nil
 		}
-		proc, err := runtime.Start(cmd.Context(), cfg, nil)
+		proc, err := lorn.StartWorker(cmd.Context(), cfg, nil)
 		if err != nil {
 			return err
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 		defer stop()
 		err = proc.Run(ctx)
-		if err == context.Canceled {
+		if errors.Is(err, context.Canceled) {
 			return nil
 		}
 		return err
