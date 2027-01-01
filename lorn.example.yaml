@@ -12,3 +12,11 @@ turns:
 steps:
   reply:
     model: ""
+models:
+  echo:
+    driver: echo
+  remote:
+    driver: openai
+    baseUrl: https://api.openai.com/v1
+    apiKeyEnv: OPENAI_API_KEY
+    model: gpt-4o-mini

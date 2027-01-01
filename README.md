@@ -19,18 +19,22 @@ import "github.com/Syluxso/lorn"
 1. Config names the turn and the steps inside it.
 2. The async driver queues an internal run for that turn. SQLite is the default. Kafka is a stub you can select.
 3. The loop claims the run and calls the model once per step.
-4. Each step can name a different model. Change the live config to route the next turn without a restart.
+4. Each step can name a different model. A model name maps to the echo driver or an OpenAI-compatible endpoint. Change the live config to route the next turn without a restart.
 5. The memory driver stores the steps. SQLite is the default. Postgres is available when you set its DSN.
 6. Auth is off unless you set `Runtime.Auth`. Empty identity fields stay null.
 
-The API, the MCP tool `lorn_turn`, and the `lorn` CLI call the same `Runtime`.
+The API, the MCP tool `lorn_turn`, and the `lorn` CLI call the same `Runtime`. `TokenAuth` is one bearer-token hook.
 
 ## Local turn
 
 ```sh
-go run ./cmd/lorn turn -input "hello"
-go run ./cmd/lorn serve -addr :8080
+go run ./cmd/lorn turn --input "hello"
+go run ./cmd/lorn serve --addr :8080
+go run ./cmd/lorn mcp
+go run ./cmd/lorn --version
 ```
+
+`lorn run` is an alias of `lorn turn`. The word run in the output is the internal trace.
 
 Copy `lorn.example.yaml` when you want to change drivers or models.
 
@@ -57,5 +61,5 @@ steps:
 - `POST /v1/turns` with `{"turn":"agent","input":"hello","model":""}`
 - `GET /v1/turns/{id}`
 - `GET /v1/turns/{id}/trace` for the internal run
-- `POST /mcp` with MCP methods `initialize`, `tools/list`, and `tools/call`
-- `lorn turn` and `lorn serve`
+- `POST /mcp` and `lorn mcp` with MCP methods `initialize`, `tools/list`, and `tools/call`
+- `lorn turn`, `lorn serve`, and `lorn mcp`

@@ -26,12 +26,21 @@ type StepSpec struct {
 	System string `yaml:"system"`
 }
 
+// ModelSpec assigns one model name to a driver. Change it while the process runs.
+type ModelSpec struct {
+	Driver    string `yaml:"driver"`
+	BaseURL   string `yaml:"baseUrl"`
+	APIKeyEnv string `yaml:"apiKeyEnv"`
+	Model     string `yaml:"model"`
+}
+
 // Config is the live runtime config. Change it while the process runs.
 type Config struct {
-	Async  DriverConfig        `yaml:"async"`
-	Memory DriverConfig        `yaml:"memory"`
-	Turns  map[string]TurnSpec `yaml:"turns"`
-	Steps  map[string]StepSpec `yaml:"steps"`
+	Async  DriverConfig         `yaml:"async"`
+	Memory DriverConfig         `yaml:"memory"`
+	Turns  map[string]TurnSpec  `yaml:"turns"`
+	Steps  map[string]StepSpec  `yaml:"steps"`
+	Models map[string]ModelSpec `yaml:"models"`
 }
 
 // DefaultConfig is the zero-setup local path. Both drivers are SQLite.
@@ -45,6 +54,9 @@ func DefaultConfig() Config {
 		},
 		Steps: map[string]StepSpec{
 			"reply": {},
+		},
+		Models: map[string]ModelSpec{
+			"echo": {Driver: "echo"},
 		},
 	}
 }
@@ -67,6 +79,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.Steps == nil {
 		cfg.Steps = DefaultConfig().Steps
+	}
+	if cfg.Models == nil {
+		cfg.Models = DefaultConfig().Models
 	}
 	return cfg, nil
 }

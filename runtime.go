@@ -3,6 +3,7 @@ package lorn
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
@@ -27,10 +28,12 @@ func Open(ctx context.Context, cfg Config, llm LLM) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	rt := &Runtime{cfg: &cfg, async: async, mem: mem}
 	if llm == nil {
-		llm = Echo{}
+		llm = Router{cfg: rt.cfg, client: http.DefaultClient}
 	}
-	return &Runtime{cfg: &cfg, async: async, mem: mem, llm: llm}, nil
+	rt.llm = llm
+	return rt, nil
 }
 
 // Config returns the live config. Callers may change model names on it.

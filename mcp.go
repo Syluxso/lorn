@@ -1,7 +1,10 @@
 package lorn
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 )
 
@@ -17,8 +20,7 @@ type mcpCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-// MCPHandler is a small MCP endpoint. It exposes one tool, lorn_turn.
-// The tool calls the same Runtime as the API and the CLI.
+// MCPHandler is the HTTP MCP endpoint. It exposes one tool, lorn_turn.
 func MCPHandler(rt *Runtime) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req mcpRequest
@@ -26,70 +28,96 @@ func MCPHandler(rt *Runtime) http.Handler {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		switch req.Method {
-		case "initialize":
-			writeJSON(w, http.StatusOK, mcpResult(req.ID, map[string]any{
-				"protocolVersion": "2024-11-05",
-				"serverInfo":      map[string]string{"name": "lorn", "version": "0.1.0"},
-				"capabilities":    map[string]any{"tools": map[string]any{}},
-			}))
-		case "tools/list":
-			writeJSON(w, http.StatusOK, mcpResult(req.ID, map[string]any{
-				"tools": []map[string]any{{
-					"name":        "lorn_turn",
-					"description": "Submit one Lorn turn.",
-					"inputSchema": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"turn":  map[string]string{"type": "string"},
-							"input": map[string]string{"type": "string"},
-							"model": map[string]string{"type": "string"},
-						},
-						"required": []string{"input"},
-					},
-				}},
-			}))
-		case "tools/call":
-			var call mcpCall
-			if err := json.Unmarshal(req.Params, &call); err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
-			var args turnBody
-			_ = json.Unmarshal(call.Arguments, &args)
-			id, err := rt.identify(r)
-			if err != nil {
-				writeErr(w, http.StatusUnauthorized, err)
-				return
-			}
-			turnID, err := rt.Submit(r.Context(), SubmitRequest{
-				Turn: args.Turn, Input: args.Input, Model: args.Model, Identity: id,
-			})
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
-			if err := rt.Drain(r.Context()); err != nil {
-				writeErr(w, http.StatusBadGateway, err)
-				return
-			}
-			turn, err := rt.Get(r.Context(), turnID)
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err)
-				return
-			}
-			raw, _ := json.Marshal(map[string]any{"turn": turn})
-			writeJSON(w, http.StatusOK, mcpResult(req.ID, map[string]any{
-				"content": []map[string]string{{"type": "text", "text": string(raw)}},
-			}))
-		default:
-			writeJSON(w, http.StatusOK, map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"error":   map[string]any{"code": -32601, "message": "method not found"},
-			})
-		}
+		status, body := rt.mcpHTTP(r.Context(), req, r.Header.Get("Authorization"))
+		writeJSON(w, status, body)
 	})
+}
+
+// ServeStdio speaks MCP on stdin and stdout, one JSON object per message.
+func ServeStdio(ctx context.Context, rt *Runtime, in io.Reader, out io.Writer) error {
+	dec := json.NewDecoder(in)
+	enc := json.NewEncoder(out)
+	for {
+		var req mcpRequest
+		if err := dec.Decode(&req); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		_, body := rt.mcpHTTP(ctx, req, "")
+		if err := enc.Encode(body); err != nil {
+			return err
+		}
+	}
+}
+
+func (rt *Runtime) mcpHTTP(ctx context.Context, req mcpRequest, authorization string) (int, any) {
+	switch req.Method {
+	case "initialize":
+		return http.StatusOK, mcpResult(req.ID, map[string]any{
+			"protocolVersion": "2024-11-05",
+			"serverInfo":      map[string]string{"name": "lorn", "version": Version},
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+		})
+	case "tools/list":
+		return http.StatusOK, mcpResult(req.ID, map[string]any{
+			"tools": []map[string]any{{
+				"name":        "lorn_turn",
+				"description": "Submit one Lorn turn.",
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"turn":  map[string]string{"type": "string"},
+						"input": map[string]string{"type": "string"},
+						"model": map[string]string{"type": "string"},
+					},
+					"required": []string{"input"},
+				},
+			}},
+		})
+	case "tools/call":
+		var call mcpCall
+		if err := json.Unmarshal(req.Params, &call); err != nil {
+			return http.StatusBadRequest, map[string]string{"error": err.Error()}
+		}
+		var args turnBody
+		_ = json.Unmarshal(call.Arguments, &args)
+		id, err := rt.identifyHeader(ctx, authorization)
+		if err != nil {
+			return http.StatusUnauthorized, map[string]string{"error": err.Error()}
+		}
+		turnID, err := rt.Submit(ctx, SubmitRequest{
+			Turn: args.Turn, Input: args.Input, Model: args.Model, Identity: id,
+		})
+		if err != nil {
+			return http.StatusBadRequest, map[string]string{"error": err.Error()}
+		}
+		if err := rt.Drain(ctx); err != nil {
+			return http.StatusBadGateway, map[string]string{"error": err.Error()}
+		}
+		turn, err := rt.Get(ctx, turnID)
+		if err != nil {
+			return http.StatusInternalServerError, map[string]string{"error": err.Error()}
+		}
+		raw, _ := json.Marshal(map[string]any{"turn": turn})
+		return http.StatusOK, mcpResult(req.ID, map[string]any{
+			"content": []map[string]string{{"type": "text", "text": string(raw)}},
+		})
+	default:
+		return http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"error":   map[string]any{"code": -32601, "message": "method not found"},
+		}
+	}
+}
+
+func (rt *Runtime) identifyHeader(ctx context.Context, authorization string) (Identity, error) {
+	if rt.Auth == nil {
+		return Identity{}, nil
+	}
+	return rt.Auth.Identify(ctx, authorization)
 }
 
 func mcpResult(id any, result any) map[string]any {

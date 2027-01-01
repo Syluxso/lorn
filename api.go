@@ -78,10 +78,7 @@ func Handler(rt *Runtime) http.Handler {
 }
 
 func (rt *Runtime) identify(r *http.Request) (Identity, error) {
-	if rt.Auth == nil {
-		return Identity{}, nil
-	}
-	return rt.Auth.Identify(r.Context(), r.Header.Get("Authorization"))
+	return rt.identifyHeader(r.Context(), r.Header.Get("Authorization"))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
